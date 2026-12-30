@@ -1,96 +1,113 @@
-# brev-on-blood
+# Sanguis
 
-**BREV (M0 subset) implemented in [Blood](https://github.com/anomalyco/blood) 0.0.23.**
+**BREV 0.27.0 implemented in [Blood](https://github.com/anomalyco/blood) 0.0.23 — no Rust at runtime.**
 
 [Русская версия](README.ru.md)
 
-A clause-syntax language — clauses end with `.`, argument lists close by arity, `|` pipes put the
-value last, `_` is a one-argument lambda, `when` guards replace `if/else` ladders — reimplemented
-as a single native Blood program. Zero dependency on the Rust implementation at runtime: Rust
-`brev` is only the **oracle** for diff tests.
+A clause-syntax language (`fact(n) = 1 when n <= 1.`) — the reference implementation
+[kostyk348/brev](https://github.com/kostyk348/brev) (Rust, 0.27.0) rewritten in Blood:
+one native exe, zero third-party runtime dependencies. Rust `brev` is only the **oracle**
+for differential tests.
 
-```blood
+```brev
 fact(n) = 1 when n <= 1.
 fact(n) = n * fact(n - 1).
 println("6! =", fact(6)).
 ```
 ```
-$ brev run examples/fact.brev
+$ ./target/sanguis.exe run tests/fact.brev
 6! = 720
 ```
 
-## Status: M0 subset, not a replacement
+## Parity vs the reference (measured: Windows 11 x64, Blood 0.0.23, BREV 0.27.0)
 
-This is an R&D showcase, not a drop-in replacement for [kostyk348/brev](https://github.com/kostyk348/brev)
-(Rust, 23 kLOC, 0.27.0). Frozen subset: semantics comparable to BREV **0.27.0 M0**.
-
-Implemented:
-- lexer: ints (i64), strings with `\n \t \r \" \\` escapes, names (incl. `_`, `?`, `_name`),
-  `#` comments, operators `+ - * / % = < <= > >= and or not`, keywords `when then else if cond true false nil`;
-- parser: arity prescan → argument lists close by arity, `)` optional; greedy arguments;
-  clauses with `when` guards; bindings; `cond`/`if`; `<=`/`>=`; `,` is noise; `caps(...).` accepted and ignored;
-- pipes: value-last stage, partial application in the stage, `_` placeholder → one-arg lambda,
-  bare stage `5|sq`;
-- eval: integers in Rust semantics (truncating `/`, `%` sign of dividend), string `+`,
-  comparisons, equality incl. lists, short-circuit `and`/`or`, recursion;
-  **fuel** 200 000, **depth** 400 (same defaults as the Rust VM's --fuel/--max-depth);
-- closures as **data** (`FnDef { clauses, env }` — Blood has no capturing stored closures);
-- builtins: `add sub mul div mod eq lt le gt ge not len range filter map reduce cons list rev str nth
-  println prn print`;
-- CLI: `run FILE [--print]`, `eval SRC`, `repl` (blank line submits; clauses reload in place — redefine `sq` and the next call sees the new clause group);
-- errors: `E-LEX E-READ E-ARITY E-UNBOUND E-TYPE E-RUNTIME E-FUEL E-DEPTH E-IO` → stderr, exit 1.
-
-Numbers on this machine (Windows 11, Blood 0.0.23, LLVM 23.1.7 + xwin CRT/SDK):
-
-| metric | value |
+| Suite | Result |
 |---|---|
-| Blood source | **1523 LOC** in one file `src/brev.blood` |
-| binary | **308 224 bytes** (`target/brev.exe`) |
-| clean build | **2.7 s** (`blood build brev.main -o target/brev.exe`) |
-| oracle diff tests | **10/10 PASS** (`python3 tests/diff.py`, identical stdout) |
-| top-level examples of Rust brev | 3/16 identical (`fact`, `pipeline`, `cond`), 5 need caps/fs, 8 use features outside M0 |
+| `brev/examples` corpus — 68 files, `run` | **68/68** — stdout and exit code byte-identical |
+| Same corpus, `run --print` | **68/68** |
+| Differential `eval` probes (97 expressions: arithmetic, strings, lists, dicts, JSON, regex, variants, records, macros, quotes, variadics, patterns, errors-as-values) | **48/48** + **49/49** |
+| CLI cases (`run --print`, `eval` without trailing dot, missing file) | **4/4** |
+| REPL (multiline input, `(help)`, `(quit)`, multi-clause paste) | **3/3** byte-identical |
+| Own diff tests `tests/diff.py` | **10/10** |
 
-## Not in M0 (honest gaps)
+The corpus includes 26 files on which the reference itself exits with an error (missing
+files/dirs, `/proc/meminfo`, deliberate errors): Sanguis reproduces their exit code and stdout too.
 
-pattern heads (`fact(0) = 1.`, `[x|rest]`, `{x y}`), floats, `dict`/JSON, `try`/`attempt`/`exec`,
-`caps(:fs)` gating (accepted-and-ignored), `load`/modules, records/variants/case/macros/quotes,
-`\(x)` lambdas, variadic `add/sub/mul/str` folding, `fmt`/`dump`/`tokens`, `--fuel` flags,
-`spawn`, `vm` bytecode; no `Rc` — environments are cloned (`Vec<Map<str, Val>>`), so this is a
-correctness-first interpreter, not a speed one.
+## Implemented
 
-## Build
+- **Lexer, arity prescan, parser — 1:1 with the reference.** AST is S-expressions (`Val`):
+  the prescanned arity closes argument lists (`)` optional), greedy arguments, `|` pipes with
+  value-last and `_ → lambda`, `when` guards, `if/cond/case`, `\(...)` lambdas, `quote` and
+  quasiquote `` `(... ,x) ``, macros (forms substituted lazily), `variant`/`record` with
+  constructors, `contract ... needs/ensures`, `export`/`undef`, infix `is`,
+  `caps(:fs :proc :time :rand :env :net)` — actually gates builtins (`E-CAP`).
+- **Patterns:** literals, `_`, names (repeated name must be equal), lists `[a b | tail]`,
+  dicts `{a b}`, alternatives `0 | 1`, constructors `some(x)`, nested.
+- **Values:** `nil/bool/int(i64)/float(f64)/str/sym/key/list/map/closure/builtin`;
+  printing 1:1 (`name(a b)`, `dict("k" v)`, `#<fn name>`, `#<builtin name>`).
+- **Evaluator:** closures-as-data (environment clone), fuel (200 000, `--fuel 0` = unlimited),
+  depth 512 (`--max-depth N`), error codes
+  `E-LEX E-READ E-ARITY E-UNBOUND E-TYPE E-RUNTIME E-FUEL E-DEPTH E-IO E-CAP`.
+- **Builtins (85):** arithmetic/comparison, strings (`len upper lower trim split join format
+  slice repeat index_of contains? starts? ends?`), lists/dicts (`list nth push cons concat
+  rev range map filter reduce dict get set del has keys vals sort min max`), JSON
+  (`json_parse/json_print`), regex (`matches? find find_all replace`), `attempt/try`,
+  `type/is/int/float/error/eval/str`, filesystem (`read write load ls glob exists? is_dir?
+  is_file? mkdir size basename dirname path_join ext`), `exec`, `args`, `env`, `now`, `rand`.
+- **JSON** — port of `json.rs`: depth 128, duplicate keys (last wins, position kept),
+  messages `json: ... at char N`.
+- **Regex** — port of `rx.rs`: `.` `*` `+` `?` classes `[a-z]` `[^...]` `\d \w \s \D \W \S`,
+  line-oriented `^`/`$`, Russian error messages; no groups/`|`/lazy quantifiers (same as reference).
+- **CLI:** `run FILE [--print] [--fuel N] [--max-depth N] [-- passthrough...]`, `eval SRC`,
+  `repl`, `--version`.
 
-Needs a Blood 0.0.23 toolchain (see `bloodshot` `docs/setup.md`; Windows x64 is experimental:
-LLVM 19+, MSVC CRT + Windows SDK headers/libs, or the xwin path used for the numbers above).
+## Known differences and boundaries
 
-```bash
-cd <workspace>/bloodshot-test/bloodshot
-source target/win/env.sh            # PATH/BLOOD_CC/INCLUDE/LIB for the Blood native link
-cd ../../brev-on-blood
-blood check .
-blood build brev.main -o target/brev.exe
-./target/brev.exe run tests/fact.brev
-```
-
-Test against the Rust oracle:
-
-```bash
-git clone https://github.com/kostyk348/brev && (cd brev && cargo build --release)
-export BREV_REF=../brev/target/release/brev.exe   # or the default sibling path
-python3 tests/diff.py   # 10/10 passed
-```
+- `rand()` returns a constant 0.5 — the reference xorshift seed is not reproduced (cap `:rand`);
+- `now()` returns 0 — Blood std only exposes a monotonic clock (cap `:time`);
+- `exec(prog args...)` goes through `std.sys.Process.run`: a successful process yields real
+  `{code out err}`; non-zero exit / missing program → `{code:-1, out:"", err:"exec failed"}`
+  (the reference reports real code/out/err even for non-zero exits);
+- the reference's network builtins `http_get`, `net_connect`, `tcp_*` are not implemented;
+- `upper`/`lower` are ASCII-only (Cyrillic case is unchanged);
+- very large integral floats print in exponent form (`1e18` instead of
+  `1000000000000000000.0`) — Blood f64 printing difference;
+- allocation budgets (`--max-alloc`, `E-LIMIT`) are not enforced;
+- `contract` is parsed and stored, but `--assert` call-time checking is not implemented;
+- stderr diagnostic format differs (stdout and exit codes match);
+- `load` dedupes by raw path string, not canonical path.
 
 ## Layout
 
 ```
-package.blood        Package { name: "brevonblood" }
-src/brev.blood       everything: tokens, prescan, parser, eval, builtins, REPL, CLI
-tests/*.brev         10 oracle tests (fact, pipeline, cond + 7 feature files)
-tests/diff.py        diff runner vs Rust brev
+src/lex.blood        711   tokens, lexer, arity prescan, table of 85 builtins
+src/ast.blood        311   Pat/Val/Closure/Item/State, value printing
+src/parse.blood     1141   S-expression parser (all reference forms and rules)
+src/eval.blood       936   evaluator, special forms, patterns, image loading, caps
+src/builtins.blood  1346   builtins (dispatcher + implementations)
+src/rxx.blood        340   port of the rx.rs regex engine
+src/jsonx.blood      341   port of json.rs + UTF-8 decoder
+src/main.blood       404   CLI: run / eval / repl, options
+tests/                    10 diff tests + 3 parity scripts against the reference
 ```
+**5 530 lines of Blood** → `target/sanguis.exe` **864 768 bytes**.
+
+## Build and verify
+
+```sh
+source <bloodshot>/target/win/env.sh      # PATH to blood + BLOOD_STD_STORE
+blood check .
+blood build sanguis.main -o target/sanguis.exe
+
+python3 tests/diff.py            # 10/10: own tests vs the Rust reference
+python3 tests/parity_eval.py     # 48/48: eval probes
+python3 tests/parity_eval2.py    # 49/49 + 4/4 CLI
+python3 tests/parity_sweep.py    # 68/68: the whole examples corpus
+```
+Reference location: `BREV_REF=/path/to/brev(.exe)` or the sibling folder
+`../brev-study/brev` (default binary `../brev-study/brev/target/release/brev.exe`,
+corpus `../brev-study/brev/examples`).
 
 ## License
 
-MIT (see `LICENSE`). Test files `tests/fact.brev`, `tests/pipeline.brev`, `tests/cond.brev`
-are copied from [kostyk348/brev](https://github.com/kostyk348/brev) (© Konstantin Parashchuk).
-The Blood implementation is an independent reimplementation; no Rust code was copied.
+MIT (see [LICENSE](LICENSE)).

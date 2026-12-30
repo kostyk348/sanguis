@@ -1,0 +1,341 @@
+/// Sanguis v2: JSON (порт эталона: crates/brev-core/src/json.rs) + UTF-8 декодер.
+namespace sanguis
+
+pub struct JText { cps: Vec<u32>, offs: Vec<u64> }
+
+/// Декодирует валидный UTF-8 (Blood str всегда валиден) в кодовые точки + байтовые смещения.
+pub fn utf8_decode(s: str) -> JText {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let cps = Vec.new<u32>()
+    let offs = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = b.byte(i).to_i64()
+        offs.push(i)
+        if b0 < 128i64 {
+            cps.push(b0.to_u32())
+            i = i + 1u64
+        } else if b0 < 224i64 {
+            let b1 = b.byte(i + 1u64).to_i64()
+            let cp = (b0 - 192i64) * 64i64 + (b1 - 128i64)
+            cps.push(cp.to_u32())
+            i = i + 2u64
+        } else if b0 < 240i64 {
+            let b1 = b.byte(i + 1u64).to_i64()
+            let b2 = b.byte(i + 2u64).to_i64()
+            let cp = (b0 - 224i64) * 4096i64 + (b1 - 128i64) * 64i64 + (b2 - 128i64)
+            cps.push(cp.to_u32())
+            i = i + 3u64
+        } else {
+            let b1 = b.byte(i + 1u64).to_i64()
+            let b2 = b.byte(i + 2u64).to_i64()
+            let b3 = b.byte(i + 3u64).to_i64()
+            let cp = (b0 - 240i64) * 262144i64 + (b1 - 128i64) * 4096i64 + (b2 - 128i64) * 64i64 + (b3 - 128i64)
+            cps.push(cp.to_u32())
+            i = i + 4u64
+        }
+    }
+    offs.push(n)
+    JText { cps: cps, offs: offs }
+}
+
+fn push_cp(mut s: str, cp: u32) {
+    s.push(std.text.from_scalar(cp))
+}
+
+// ---------------------------------------------------------------- парсер
+pub struct JP { c: Vec<u32>, i: u64 }
+
+fn jerr(p: JP, m: str) -> Err {
+    Err { kind: K_TYPE, at: 0u64, msg: "json: ${m} at char ${p.i}" }
+}
+
+fn jp_peek(p: JP) -> i64 {
+    if p.i < p.c.len() {
+        let v = p.c.get(p.i) ?? 0u32
+        v.to_i64()
+    } else { -1i64 }
+}
+
+fn jp_bump(mut p: JP) -> i64 {
+    let v = jp_peek(p)
+    if v >= 0i64 { p.i = p.i + 1u64 }
+    v
+}
+
+fn jp_ws(mut p: JP) {
+    let go = true
+    while go {
+        let c = jp_peek(p)
+        if c == 32i64 || c == 9i64 || c == 10i64 || c == 13i64 {
+            p.i = p.i + 1u64
+        } else { go = false }
+    }
+}
+
+fn jp_hex4(mut p: JP) -> u32 fails { Err } {
+    let v: u32 = 0u32
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let c = jp_bump(mut p)
+        if c < 0i64 { fail jerr(p, "truncated \\u escape") }
+        let d: i64 = 0i64
+        if c >= 48i64 && c <= 57i64 { d = c - 48i64 }
+        else if c >= 65i64 && c <= 70i64 { d = c - 55i64 }
+        else if c >= 97i64 && c <= 102i64 { d = c - 87i64 }
+        else { fail jerr(p, "bad hex digit") }
+        v = v * 16u32 + d.to_u32()
+        k = k + 1u64
+    }
+    v
+}
+
+fn jp_string(mut p: JP) -> str fails { Err } {
+    if jp_bump(mut p) != 34i64 { fail jerr(p, "expected a string") }
+    let out = "".clone()
+    let done = false
+    while !done {
+        let c = jp_bump(mut p)
+        if c < 0i64 { fail jerr(p, "unterminated string") }
+        else if c == 34i64 { done = true }
+        else if c == 92i64 {
+            let e = jp_bump(mut p)
+            if e == 34i64 { out.push("\"") }
+            else if e == 92i64 { out.push("\\") }
+            else if e == 47i64 { out.push("/") }
+            else if e == 98i64 { push_cp(mut out, 8u32) }
+            else if e == 102i64 { push_cp(mut out, 12u32) }
+            else if e == 110i64 { push_cp(mut out, 10u32) }
+            else if e == 114i64 { push_cp(mut out, 13u32) }
+            else if e == 116i64 { push_cp(mut out, 9u32) }
+            else if e == 117i64 {
+                let hi = jp_hex4(mut p)?
+                if hi >= 55296u32 && hi < 56320u32 {
+                    if jp_bump(mut p) != 92i64 || jp_bump(mut p) != 117i64 {
+                        fail jerr(p, "unpaired surrogate")
+                    }
+                    let lo = jp_hex4(mut p)?
+                    if !(lo >= 56320u32 && lo < 57344u32) {
+                        fail jerr(p, "invalid low surrogate")
+                    }
+                    let code = 65536u32 + (hi - 55296u32) * 1024u32 + (lo - 56320u32)
+                    if code > 1114111u32 { fail jerr(p, "invalid code point") }
+                    push_cp(mut out, code)
+                } else if hi >= 56320u32 && hi < 57344u32 {
+                    fail jerr(p, "invalid code point")
+                } else if hi > 1114111u32 {
+                    fail jerr(p, "invalid code point")
+                } else {
+                    push_cp(mut out, hi)
+                }
+            }
+            else { fail jerr(p, "unknown escape") }
+        } else {
+            push_cp(mut out, c.to_u32())
+        }
+    }
+    out
+}
+
+fn jp_literal(mut p: JP, word: str) -> () fails { Err } {
+    let xt = utf8_decode(word.clone())
+    for wc in xt.cps {
+        if jp_bump(mut p) != wc.to_i64() {
+            let m = "expected `${word}`"
+            fail jerr(p, m)
+        }
+    }
+}
+
+fn jp_number(mut p: JP) -> Val fails { Err } {
+    let start = p.i
+    if jp_peek(p) == 45i64 { let _ = jp_bump(mut p) }
+    while jp_peek(p) >= 48i64 && jp_peek(p) <= 57i64 { let _ = jp_bump(mut p) }
+    let is_float = false
+    if jp_peek(p) == 46i64 {
+        is_float = true
+        let _ = jp_bump(mut p)
+        while jp_peek(p) >= 48i64 && jp_peek(p) <= 57i64 { let _ = jp_bump(mut p) }
+    }
+    if jp_peek(p) == 101i64 || jp_peek(p) == 69i64 {
+        is_float = true
+        let _ = jp_bump(mut p)
+        if jp_peek(p) == 43i64 || jp_peek(p) == 45i64 { let _ = jp_bump(mut p) }
+        while jp_peek(p) >= 48i64 && jp_peek(p) <= 57i64 { let _ = jp_bump(mut p) }
+    }
+    let text = "".clone()
+    let k = start
+    while k < p.i {
+        push_cp(mut text, p.c.get(k) ?? 0u32)
+        k = k + 1u64
+    }
+    if text.len() == 0u64 || text == "-" { fail jerr(p, "malformed number") }
+    if !is_float {
+        let ok: Option<i64> = try { .Some(std.num.parse_i64(text.clone())?) } catch { e => .None }
+        match ok {
+            .Some(i) => return Val.Int(i),
+            .None => {}
+        }
+    }
+    let of: Option<f64> = try { .Some(std.num.parse_f64(text.clone())?) } catch { e => .None }
+    match of {
+        .Some(f) => {
+            if f > 1.0e308 || f < -1.0e308 || f != f { fail jerr(p, "number out of range") }
+            Val.Flt(f)
+        }
+        .None => fail jerr(p, "number out of range"),
+    }
+}
+
+fn jp_value(mut p: JP, depth: i64) -> Val fails { Err } {
+    if depth > 128i64 { fail jerr(p, "nesting too deep") }
+    jp_ws(mut p)
+    let c = jp_peek(p)
+    if c == 123i64 {
+        p.i = p.i + 1u64
+        let pairs = Vec.new<Pair>()
+        jp_ws(mut p)
+        if jp_peek(p) == 125i64 {
+            p.i = p.i + 1u64
+            return Val.Map(pairs)
+        }
+        let done = false
+        while !done {
+            jp_ws(mut p)
+            let k = jp_string(mut p)?
+            jp_ws(mut p)
+            if jp_bump(mut p) != 58i64 { fail jerr(p, "expected `:` after an object key") }
+            let v = jp_value(mut p, depth + 1i64)?
+            pairs = map_set(pairs, Val.Str(k.clone()), v)
+            jp_ws(mut p)
+            let sep = jp_bump(mut p)
+            if sep == 44i64 {
+            } else if sep == 125i64 {
+                done = true
+            } else {
+                fail jerr(p, "expected `,` or `}`")
+            }
+        }
+        Val.Map(pairs)
+    } else if c == 91i64 {
+        p.i = p.i + 1u64
+        let items = Vec.new<Val>()
+        jp_ws(mut p)
+        if jp_peek(p) == 93i64 {
+            p.i = p.i + 1u64
+            return Val.List(items)
+        }
+        let done = false
+        while !done {
+            let v = jp_value(mut p, depth + 1i64)?
+            items.push(v)
+            jp_ws(mut p)
+            let sep = jp_bump(mut p)
+            if sep == 44i64 {
+            } else if sep == 93i64 {
+                done = true
+            } else {
+                fail jerr(p, "expected `,` or `]`")
+            }
+        }
+        Val.List(items)
+    } else if c == 34i64 {
+        Val.Str(jp_string(mut p)?)
+    } else if c == 116i64 {
+        jp_literal(mut p, "true".clone())?
+        Val.Bool(true)
+    } else if c == 102i64 {
+        jp_literal(mut p, "false".clone())?
+        Val.Bool(false)
+    } else if c == 110i64 {
+        jp_literal(mut p, "null".clone())?
+        Val.Nil
+    } else if c == 45i64 || (c >= 48i64 && c <= 57i64) {
+        jp_number(mut p)?
+    } else if c < 0i64 {
+        fail jerr(p, "unexpected end of input")
+    } else {
+        fail jerr(p, "unexpected character")
+    }
+}
+
+pub fn json_parse_str(src: str) -> Val fails { Err } {
+    let xt = utf8_decode(src)
+    let p = JP { c: xt.cps.clone(), i: 0u64 }
+    jp_ws(mut p)
+    let v = jp_value(mut p, 0i64)?
+    jp_ws(mut p)
+    if p.i < p.c.len() { fail jerr(p, "trailing characters after the JSON value") }
+    v
+}
+
+// ---------------------------------------------------------------- печать
+fn json_escape(s: str) -> str {
+    let out = "\"".clone()
+    let xt = utf8_decode(s)
+    for c in xt.cps {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else if c < 32u32 {
+            out.push("\\u00")
+            out.push(hexlc(((c >> 4u32) & 15u32).to_i64()))
+            out.push(hexlc((c & 15u32).to_i64()))
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn hexlc(v: i64) -> str {
+    if v < 10i64 { "${(48i64 + v).to_u8().to_i64()}" }
+    else { "${(87i64 + v).to_u8().to_i64()}" }
+}
+
+fn json_print_val(v: Val) -> str {
+    match v {
+        .Nil => "null".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(i) => "${i}",
+        .Flt(f) => {
+            if f != f || f > 1.0e308 || f < -1.0e308 { "null".clone() }
+            else if f == f.floor() && f < 1.0e15 && f > -1.0e15 { "${f}" }
+            else { "${f}" }
+        }
+        .Str(s) => json_escape(s.clone()),
+        .Sym(s) => json_escape(s.clone()),
+        .Key(s) => json_escape(s.clone()),
+        .List(items) => {
+            let out = "[".clone()
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(json_print_val(items.get(i) ?? Val.Nil))
+                i = i + 1u64
+            }
+            out.push("]")
+            out
+        }
+        .Map(pairs) => {
+            let out = "{".clone()
+            let i: u64 = 0u64
+            while i < pairs.len() {
+                let p = pairs.get(i) ?? Pair { k: Val.Nil, v: Val.Nil }
+                if i > 0u64 { out.push(",") }
+                out.push(json_escape(render_val(p.k.clone())))
+                out.push(":")
+                out.push(json_print_val(p.v.clone()))
+                i = i + 1u64
+            }
+            out.push("}")
+            out
+        }
+        .Fn(_) => "null".clone(),
+        .Builtin(_) => "null".clone(),
+    }
+}

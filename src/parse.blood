@@ -1,0 +1,1141 @@
+/// Sanguis v2: парсер BREV (AST = Val-формы, как в эталоне).
+namespace sanguis
+
+pub struct P { toks: Vec<Tok>, pos: u64, ar: Arities, stage: bool }
+
+pub fn parse(toks: Vec<Tok>, ar: Arities) -> Vec<Item> fails { Err } {
+    let p = P { toks: toks.clone(), pos: 0u64, ar: ar.clone(), stage: false }
+    p.program()?
+}
+
+fn P.peek(p: P) -> Tok { p.toks.get(p.pos) ?? Tok.Eof }
+fn P.at(p: P, k: u64) -> Tok { p.toks.get(p.pos + k) ?? Tok.Eof }
+
+fn P.bump(mut p: P) -> Tok {
+    let t = p.peek()
+    p.pos = p.pos + 1u64
+    t
+}
+
+fn P.eat(mut p: P, tg: i64) -> bool {
+    if tag(p.peek()) == tg {
+        let _ = p.bump()
+        true
+    } else { false }
+}
+
+fn P.expect(mut p: P, tg: i64) -> () fails { Err } {
+    if tag(p.peek()) == tg { let _ = p.bump() }
+    else { fail Err { kind: K_READ, at: p.pos, msg: "" } }
+}
+
+fn P.program(mut p: P) -> Vec<Item> fails { Err } {
+    let items = Vec.new<Item>()
+    while tag(p.peek()) != T_EOF {
+        let tg = tag(p.peek())
+        if tg == T_DOT || tg == T_COMMA {
+            let _ = p.bump()
+            continue
+        }
+        let it = p.item()?
+        items.push(it)
+    }
+    items
+}
+
+/// `NAME ( ... ) =` — скан до закрывающей `)` и проверка `=`.
+fn P.head_at(p: P) -> bool {
+    let j = p.pos + 1u64
+    let depth: i64 = 0
+    let done = false
+    let res = false
+    while !done {
+        let k = tag(p.toks.get(j) ?? Tok.Eof)
+        if k == T_EOF { done = true }
+        else if k == T_LPAREN || k == T_LBRACKET || k == T_LBRACE {
+            depth = depth + 1
+            j = j + 1u64
+        } else if k == T_RPAREN || k == T_RBRACKET || k == T_RBRACE {
+            depth = depth - 1
+            if depth == 0 {
+                res = tag(p.toks.get(j + 1u64) ?? Tok.Eof) == T_EQ
+                done = true
+            }
+            j = j + 1u64
+        } else { j = j + 1u64 }
+    }
+    res
+}
+
+fn P.is_word(p: P, w: str) -> bool {
+    match p.peek() {
+        .Name(s) => s == w,
+        _ => false,
+    }
+}
+
+struct NameParams { names: Vec<str>, variadic: bool }
+
+/// список имён в скобках: `(a b)` / `(a ...)`
+fn P.name_params(mut p: P) -> NameParams fails { Err } {
+    if tag(p.peek()) != T_LPAREN { fail Err { kind: K_READ, at: p.pos, msg: "" } }
+    let _ = p.bump()
+    let names = Vec.new<str>()
+    let variadic = false
+    let done = false
+    while !done {
+        let tg = tag(p.peek())
+        if tg == T_RPAREN {
+            let _ = p.bump()
+            done = true
+        } else if tg == T_EOF {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        } else if tg == T_COMMA {
+            let _ = p.bump()
+        } else if tg == T_ELLIPSIS {
+            variadic = true
+            let _ = p.bump()
+        } else if tg == T_NAME {
+            match p.bump() {
+                .Name(n) => names.push(n),
+                _ => {}
+            }
+        } else if tg == T_UNDERSCORE {
+            let _ = p.bump()
+            names.push("_".clone())
+        } else {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        }
+    }
+    NameParams { names: names, variadic: variadic }
+}
+
+/// список имён до `.` (export/undef)
+fn P.name_list(mut p: P) -> Vec<str> fails { Err } {
+    let names = Vec.new<str>()
+    let done = false
+    while !done {
+        let tg = tag(p.peek())
+        if tg == T_DOT || tg == T_EOF {
+            done = true
+        } else if tg == T_COMMA {
+            let _ = p.bump()
+        } else if tg == T_NAME {
+            match p.bump() {
+                .Name(n) => names.push(n),
+                _ => {}
+            }
+        } else {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        }
+    }
+    names
+}
+
+fn P.item(mut p: P) -> Item fails { Err } {
+    // export f g.
+    if p.is_word("export") && tag(p.at(1u64)) == T_NAME {
+        let _ = p.bump()
+        let names = p.name_list()?
+        p.expect(T_DOT)?
+        return Item.Export(names)
+    }
+    // undef f g.
+    if p.is_word("undef") && tag(p.at(1u64)) == T_NAME {
+        let _ = p.bump()
+        let names = p.name_list()?
+        p.expect(T_DOT)?
+        return Item.Undef(names)
+    }
+    // contract f needs ... ens ...
+    if p.is_word("contract") && tag(p.at(1u64)) == T_NAME {
+        let nk = match p.at(2u64) { .Name(s) => s == "needs" || s == "ensures", _ => false }
+        if nk {
+            let _ = p.bump()
+            let cname = match p.bump() { .Name(n) => n, _ => "".clone() }
+            let needs: Option<Val> = .None
+            let ens: Option<Val> = .None
+            let more = true
+            while more {
+                if p.is_word("needs") {
+                    let _ = p.bump()
+                    needs = .Some(p.expr()?)
+                } else if p.is_word("ensures") {
+                    let _ = p.bump()
+                    ens = .Some(p.expr()?)
+                } else {
+                    more = false
+                }
+            }
+            p.expect(T_DOT)?
+            return Item.Contract(ContractDef { name: cname, needs: needs, ens: ens })
+        }
+    }
+    // variant Opt(some(x) none).
+    if p.is_word("variant") && tag(p.at(1u64)) == T_NAME && tag(p.at(2u64)) == T_LPAREN {
+        let _ = p.bump()
+        let vname = match p.bump() { .Name(n) => n, _ => "".clone() }
+        let _ = p.bump()
+        let ctors = Vec.new<CtorDef>()
+        let done = false
+        while !done {
+            let tg = tag(p.peek())
+            if tg == T_RPAREN {
+                let _ = p.bump()
+                done = true
+            } else if tg == T_COMMA {
+                let _ = p.bump()
+            } else if tg == T_NAME {
+                let cname = match p.bump() { .Name(n) => n, _ => "".clone() }
+                let fields = Vec.new<str>()
+                if tag(p.peek()) == T_LPAREN {
+                    let _ = p.bump()
+                    let cdone = false
+                    while !cdone {
+                        let ctg = tag(p.peek())
+                        if ctg == T_RPAREN {
+                            let _ = p.bump()
+                            cdone = true
+                        } else if ctg == T_COMMA {
+                            let _ = p.bump()
+                        } else if ctg == T_NAME {
+                            match p.bump() { .Name(f) => fields.push(f), _ => {} }
+                        } else if ctg == T_UNDERSCORE {
+                            let _ = p.bump()
+                            fields.push("_".clone())
+                        } else {
+                            fail Err { kind: K_READ, at: p.pos, msg: "" }
+                        }
+                    }
+                }
+                ctors.push(CtorDef { name: cname, fields: fields })
+            } else {
+                fail Err { kind: K_READ, at: p.pos, msg: "" }
+            }
+        }
+        p.expect(T_DOT)?
+        return Item.Variant(VariantDef { name: vname, ctors: ctors })
+    }
+    // record Point(x y).
+    if p.is_word("record") && tag(p.at(1u64)) == T_NAME && tag(p.at(2u64)) == T_LPAREN {
+        let _ = p.bump()
+        let rname = match p.bump() { .Name(n) => n, _ => "".clone() }
+        let np = p.name_params()?
+        p.expect(T_DOT)?
+        return Item.Record(RecordDef { name: rname, fields: np.names })
+    }
+    // macro unless(c t) = `...
+    if p.is_word("macro") && tag(p.at(1u64)) == T_NAME && tag(p.at(2u64)) == T_LPAREN {
+        let _ = p.bump()
+        let mname = match p.bump() { .Name(n) => n, _ => "".clone() }
+        let np = p.name_params()?
+        p.expect(T_EQ)?
+        let raw = p.expr()?
+        let tmpl: Option<Val> = .None
+        match raw {
+            .List(items) => {
+                if items.len() == 2u64 {
+                    let h = items.get(0u64) ?? Val.Nil
+                    if sym_name(h) == "quasiquote" {
+                        tmpl = .Some(items.get(1u64) ?? Val.Nil)
+                    }
+                }
+            }
+            _ => {}
+        }
+        match tmpl {
+            .Some(t) => {
+                p.expect(T_DOT)?
+                return Item.Macro(MacroDef { name: mname, params: np.names, template: t })
+            }
+            .None => { fail Err { kind: K_READ, at: p.pos, msg: "" } }
+        }
+    }
+    // binding: NAME = expr .
+    let t = p.peek()
+    if tag(t.clone()) == T_NAME && tag(p.at(1u64)) == T_EQ {
+        let name = match t { .Name(s) => s, _ => "".clone() }
+        let _ = p.bump()
+        let _ = p.bump()
+        let body = p.expr()?
+        p.expect(T_DOT)?
+        return Item.Bind(name, body)
+    }
+    // clause: NAME ( pats ) = expr [when guard] .
+    if tag(t.clone()) == T_NAME && tag(p.at(1u64)) == T_LPAREN && p.head_at() {
+        let name = match t { .Name(s) => s, _ => "".clone() }
+        let _ = p.bump()
+        let pp = p.pat_params()?
+        p.expect(T_EQ)?
+        let body = p.expr()?
+        let guard: Option<Val> = .None
+        if tag(p.peek()) == T_WHEN {
+            let _ = p.bump()
+            guard = .Some(p.expr()?)
+        }
+        p.expect(T_DOT)?
+        return Item.Clause(ClauseItem { name: name, pats: pp.pats, variadic: pp.variadic, guard: guard, body: body })
+    }
+    // caps(:fs). — в эталоне это special form в выражении: caps(:fs)
+    let e = p.expr()?
+    p.expect(T_DOT)?
+    Item.Expr(e)
+}
+
+struct PatParams { pats: Vec<Pat>, variadic: bool }
+
+fn P.pat_params(mut p: P) -> PatParams fails { Err } {
+    if tag(p.peek()) != T_LPAREN { fail Err { kind: K_READ, at: p.pos, msg: "" } }
+    let _ = p.bump()
+    let pats = Vec.new<Pat>()
+    let variadic = false
+    let done = false
+    while !done {
+        let tg = tag(p.peek())
+        if tg == T_RPAREN {
+            let _ = p.bump()
+            done = true
+        } else if tg == T_COMMA {
+            let _ = p.bump()
+        } else if tg == T_ELLIPSIS {
+            variadic = true
+            let _ = p.bump()
+        } else if tg == T_EOF {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        } else {
+            let pat = p.pat()?
+            pats.push(pat)
+            if tag(p.peek()) == T_KEY {
+                let is_any = match p.peek() { .Key(k) => k == "any", _ => false }
+                if is_any { let _ = p.bump() }
+                else { fail Err { kind: K_READ, at: p.pos, msg: "" } }
+            }
+        }
+    }
+    PatParams { pats: pats, variadic: variadic }
+}
+
+fn P.pat(mut p: P) -> Pat fails { Err } {
+    let first = p.pat_atom()?
+    if tag(p.peek()) != T_PIPE { return first }
+    let branches = Vec.new<Pat>()
+    branches.push(first)
+    while tag(p.peek()) == T_PIPE {
+        let _ = p.bump()
+        let b = p.pat_atom()?
+        branches.push(b)
+    }
+    Pat.Or(branches)
+}
+
+fn P.pat_atom(mut p: P) -> Pat fails { Err } {
+    let t = p.peek()
+    let tg = tag(t.clone())
+    if tg == T_UNDERSCORE {
+        let _ = p.bump()
+        Pat.Wild
+    } else if tg == T_TRUE {
+        let _ = p.bump()
+        Pat.Lit(Val.Bool(true))
+    } else if tg == T_FALSE {
+        let _ = p.bump()
+        Pat.Lit(Val.Bool(false))
+    } else if tg == T_NIL {
+        let _ = p.bump()
+        Pat.Lit(Val.Nil)
+    } else if tg == T_NUM {
+        let _ = p.bump()
+        match t { .Num(i) => Pat.Lit(Val.Int(i)), _ => Pat.Wild }
+    } else if tg == T_FLOAT {
+        let _ = p.bump()
+        match t { .Flt(f) => Pat.Lit(Val.Flt(f)), _ => Pat.Wild }
+    } else if tg == T_STR {
+        let _ = p.bump()
+        match t { .Str(s) => Pat.Lit(Val.Str(s)), _ => Pat.Wild }
+    } else if tg == T_KEY {
+        let _ = p.bump()
+        match t { .Key(k) => Pat.Lit(Val.Key(k)), _ => Pat.Wild }
+    } else if tg == T_NAME {
+        let n = match t { .Name(s) => s, _ => "".clone() }
+        let _ = p.bump()
+        if tag(p.peek()) == T_LPAREN {
+            let _ = p.bump()
+            let args = Vec.new<Pat>()
+            let done = false
+            while !done {
+                let k = tag(p.peek())
+                if k == T_RPAREN {
+                    let _ = p.bump()
+                    done = true
+                } else if k == T_COMMA {
+                    let _ = p.bump()
+                } else if k == T_EOF {
+                    fail Err { kind: K_READ, at: p.pos, msg: "" }
+                } else {
+                    let a = p.pat_atom()?
+                    args.push(a)
+                }
+            }
+            Pat.Ctor(n, args)
+        } else {
+            Pat.Var(n)
+        }
+    } else if tg == T_LBRACKET {
+        p.list_pat()?
+    } else if tg == T_LBRACE {
+        p.map_pat()?
+    } else if tg == T_LPAREN {
+        let _ = p.bump()
+        let inner = p.pat()?
+        p.expect(T_RPAREN)?
+        inner
+    } else {
+        fail Err { kind: K_READ, at: p.pos, msg: "" }
+    }
+}
+
+fn P.list_pat(mut p: P) -> Pat fails { Err } {
+    let _ = p.bump()
+    let elems = Vec.new<Pat>()
+    let tail: Option<Pat> = .None
+    let done = false
+    while !done {
+        let tg = tag(p.peek())
+        if tg == T_RBRACKET {
+            let _ = p.bump()
+            done = true
+        } else if tg == T_COMMA {
+            let _ = p.bump()
+        } else if tg == T_EOF {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        } else if tg == T_PIPE {
+            let _ = p.bump()
+            if elems.len() == 0u64 { fail Err { kind: K_READ, at: p.pos, msg: "" } }
+            let t2 = p.peek()
+            if tag(t2.clone()) == T_NAME {
+                let n = match t2 { .Name(s) => s, _ => "".clone() }
+                let _ = p.bump()
+                tail = .Some(Pat.Var(n))
+            } else if tag(t2.clone()) == T_UNDERSCORE {
+                let _ = p.bump()
+                tail = .Some(Pat.Wild)
+            } else {
+                fail Err { kind: K_READ, at: p.pos, msg: "" }
+            }
+            while tag(p.peek()) == T_COMMA { let _ = p.bump() }
+            p.expect(T_RBRACKET)?
+            done = true
+        } else {
+            let el = p.pat_atom()?
+            elems.push(el)
+        }
+    }
+    Pat.List(elems, tail)
+}
+
+fn P.map_pat(mut p: P) -> Pat fails { Err } {
+    let _ = p.bump()
+    let fields = Vec.new<str>()
+    let done = false
+    while !done {
+        let tg = tag(p.peek())
+        if tg == T_RBRACE {
+            let _ = p.bump()
+            done = true
+        } else if tg == T_COMMA {
+            let _ = p.bump()
+        } else if tg == T_EOF {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        } else if tg == T_NAME {
+            match p.bump() { .Name(n) => fields.push(n), _ => {} }
+        } else {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        }
+    }
+    Pat.Map(fields)
+}
+
+fn cmp_tag(t: Tok) -> i64 {
+    let tg = tag(t)
+    if tg == T_EQ || tg == T_LT || tg == T_LE || tg == T_GT || tg == T_GE { tg }
+    else if tg == T_PIPE { tg }
+    else if tg == T_PLUS || tg == T_MINUS || tg == T_STAR || tg == T_SLASH || tg == T_PERCENT { tg }
+    else { 0 }
+}
+
+fn op_name(tg: i64) -> str {
+    if tg == T_EQ { "=" }
+    else if tg == T_LT { "<" }
+    else if tg == T_LE { "<=" }
+    else if tg == T_GT { ">" }
+    else if tg == T_GE { ">=" }
+    else if tg == T_PLUS { "+" }
+    else if tg == T_MINUS { "-" }
+    else if tg == T_STAR { "*" }
+    else if tg == T_SLASH { "/" }
+    else if tg == T_PERCENT { "%" }
+    else if tg == T_PIPE { "|" }
+    else if tg == T_AND { "and" }
+    else if tg == T_OR { "or" }
+    else if tg == T_NOT { "not" }
+    else { "?" }
+}
+
+fn op2(op: str, a: Val, b: Val) -> Val {
+    let items = Vec.new<Val>()
+    items.push(Val.Sym(op.clone()))
+    items.push(a.clone())
+    items.push(b.clone())
+    Val.List(items)
+}
+
+fn op1(op: str, a: Val) -> Val {
+    let items = Vec.new<Val>()
+    items.push(Val.Sym(op.clone()))
+    items.push(a.clone())
+    Val.List(items)
+}
+
+fn P.expr(mut p: P) -> Val fails { Err } { p.or_expr()? }
+
+fn P.or_expr(mut p: P) -> Val fails { Err } {
+    let out = p.and_expr()?
+    while tag(p.peek()) == T_OR {
+        let _ = p.bump()
+        let right = p.and_expr()?
+        out = op2("or".clone(), out, right)
+    }
+    out
+}
+
+fn P.and_expr(mut p: P) -> Val fails { Err } {
+    let out = p.cmp_expr()?
+    while tag(p.peek()) == T_AND {
+        let _ = p.bump()
+        let right = p.cmp_expr()?
+        out = op2("and".clone(), out, right)
+    }
+    out
+}
+
+fn P.cmp_expr(mut p: P) -> Val fails { Err } {
+    let left = p.pipe()?
+    let is_is = match p.peek() { .Name(s) => s == "is", _ => false }
+    if is_is {
+        let _ = p.bump()
+        match p.peek() {
+            .Name(ty) => {
+                let _ = p.bump()
+                let its = Vec.new<Val>()
+                its.push(Val.Sym("is".clone()))
+                its.push(left.clone())
+                its.push(Val.Key(ty.clone()))
+                return Val.List(its)
+            }
+            _ => fail Err { kind: K_READ, at: p.pos, msg: "" },
+        }
+    }
+    let tg = cmp_tag(p.peek())
+    if tg == T_EQ || tg == T_LT || tg == T_LE || tg == T_GT || tg == T_GE {
+        let _ = p.bump()
+        let right = p.pipe()?
+        op2(op_name(tg), left, right)
+    } else { left }
+}
+
+fn P.pipe(mut p: P) -> Val fails { Err } {
+    let out = p.add_expr()?
+    while tag(p.peek()) == T_PIPE {
+        let _ = p.bump()
+        let saved = p.stage
+        p.stage = true
+        let stg = p.add_expr()?
+        p.stage = saved
+        out = attach(out, stg)
+    }
+    out
+}
+
+fn P.add_expr(mut p: P) -> Val fails { Err } {
+    let out = p.mul_expr()?
+    while tag(p.peek()) == T_PLUS || tag(p.peek()) == T_MINUS {
+        let tg = tag(p.bump())
+        let right = p.mul_expr()?
+        out = op2(op_name(tg), out, right)
+    }
+    out
+}
+
+fn P.mul_expr(mut p: P) -> Val fails { Err } {
+    let out = p.unary()?
+    while tag(p.peek()) == T_STAR || tag(p.peek()) == T_SLASH || tag(p.peek()) == T_PERCENT {
+        let tg = tag(p.bump())
+        let right = p.unary()?
+        out = op2(op_name(tg), out, right)
+    }
+    out
+}
+
+fn P.unary(mut p: P) -> Val fails { Err } {
+    let tg = tag(p.peek())
+    if tg == T_MINUS {
+        let _ = p.bump()
+        let v = p.unary()?
+        op1("-".clone(), v)
+    } else if tg == T_NOT {
+        let _ = p.bump()
+        let v = p.unary()?
+        op1("not".clone(), v)
+    } else {
+        p.primary()?
+    }
+}
+
+fn starts_primary_tok(t: Tok) -> bool {
+    let tg = tag(t)
+    tg == T_NUM || tg == T_FLOAT || tg == T_STR || tg == T_KEY || tg == T_NAME
+        || tg == T_TRUE || tg == T_FALSE || tg == T_NIL || tg == T_UNDERSCORE
+        || tg == T_LPAREN || tg == T_IF || tg == T_COND || tg == T_NOT
+        || tg == T_QUOTE || tg == T_BACKSLASH || tg == T_BACKTICK
+}
+
+fn P.primary(mut p: P) -> Val fails { Err } {
+    let t = p.peek()
+    let tg = tag(t.clone())
+    if tg == T_NUM {
+        let _ = p.bump()
+        match t { .Num(v) => Val.Int(v), _ => Val.Nil }
+    } else if tg == T_FLOAT {
+        let _ = p.bump()
+        match t { .Flt(f) => Val.Flt(f), _ => Val.Nil }
+    } else if tg == T_STR {
+        let _ = p.bump()
+        match t { .Str(s) => Val.Str(s), _ => Val.Nil }
+    } else if tg == T_KEY {
+        let _ = p.bump()
+        match t { .Key(k) => Val.Key(k), _ => Val.Nil }
+    } else if tg == T_TRUE {
+        let _ = p.bump()
+        Val.Bool(true)
+    } else if tg == T_FALSE {
+        let _ = p.bump()
+        Val.Bool(false)
+    } else if tg == T_NIL {
+        let _ = p.bump()
+        Val.Nil
+    } else if tg == T_UNDERSCORE {
+        let _ = p.bump()
+        Val.Sym("_".clone())
+    } else if tg == T_QUOTE {
+        let _ = p.bump()
+        let inner = p.data()?
+        op1("quote".clone(), inner)
+    } else if tg == T_BACKSLASH {
+        let _ = p.bump()
+        let np = p.name_params()?
+        let body = p.expr()?
+        let items = Vec.new<Val>()
+        items.push(Val.Sym("lambda".clone()))
+        let ps = Vec.new<Val>()
+        let plist = np.names.clone()
+        for nm in move plist { ps.push(Val.Sym(nm)) }
+        items.push(Val.List(ps))
+        items.push(body.clone())
+        Val.List(items)
+    } else if tg == T_LPAREN {
+        let _ = p.bump()
+        let e = p.expr()?
+        p.expect(T_RPAREN)?
+        e
+    } else if tg == T_BACKTICK {
+        let _ = p.bump()
+        let form = p.quasi()?
+        op1("quasiquote".clone(), form)
+    } else if tg == T_COND {
+        p.cond_expr()?
+    } else if tg == T_IF {
+        p.if_expr()?
+    } else if tg == T_NAME {
+        let nm = match t.clone() { .Name(s) => s, _ => "".clone() }
+        if nm == "case" {
+            p.case_expr()?
+        } else {
+            let _ = p.bump()
+            if tag(p.peek()) == T_LPAREN {
+                let base = p.call(nm)?
+                p.field_suffix(base)?
+            } else {
+                p.field_suffix(Val.Sym(nm))?
+            }
+        }
+    } else {
+        fail Err { kind: K_READ, at: p.pos, msg: "" }
+    }
+}
+
+fn P.field_suffix(mut p: P, base: Val) -> Val fails { Err } {
+    let value = base.clone()
+    while tag(p.peek()) == T_KEY {
+        let k = match p.bump() { .Key(k) => k, _ => "".clone() }
+        value = op2("get".clone(), Val.Key(k), value.clone())
+        // get(:field, record) — значение последним
+    }
+    value
+}
+
+fn P.if_expr(mut p: P) -> Val fails { Err } {
+    let _ = p.bump()
+    let c = p.expr()?
+    p.expect(T_THEN)?
+    let a = p.expr()?
+    p.expect(T_ELSE)?
+    let b = p.expr()?
+    let items = Vec.new<Val>()
+    items.push(Val.Sym("if".clone()))
+    items.push(c)
+    items.push(a)
+    items.push(b)
+    Val.List(items)
+}
+
+fn P.cond_expr(mut p: P) -> Val fails { Err } {
+    let _ = p.bump()
+    let parts = Vec.new<Val>()
+    parts.push(Val.Sym("cond".clone()))
+    let done = false
+    while !done {
+        let tg = tag(p.peek())
+        if tg == T_ELSE {
+            let _ = p.bump()
+            let v = p.expr()?
+            parts.push(v)
+            done = true
+        } else if tg == T_DOT || tg == T_EOF {
+            done = true
+        } else {
+            let c = p.expr()?
+            p.expect(T_THEN)?
+            let v = p.expr()?
+            parts.push(c)
+            parts.push(v)
+        }
+    }
+    Val.List(parts)
+}
+
+fn P.case_pat(mut p: P) -> Val fails { Err } {
+    let t = p.peek()
+    let tg = tag(t.clone())
+    if tg == T_UNDERSCORE {
+        let _ = p.bump()
+        Val.Sym("_".clone())
+    } else if tg == T_NUM {
+        let _ = p.bump()
+        match t { .Num(i) => Val.Int(i), _ => Val.Nil }
+    } else if tg == T_FLOAT {
+        let _ = p.bump()
+        match t { .Flt(f) => Val.Flt(f), _ => Val.Nil }
+    } else if tg == T_STR {
+        let _ = p.bump()
+        match t { .Str(s) => Val.Str(s), _ => Val.Nil }
+    } else if tg == T_TRUE {
+        let _ = p.bump()
+        Val.Bool(true)
+    } else if tg == T_FALSE {
+        let _ = p.bump()
+        Val.Bool(false)
+    } else if tg == T_NIL {
+        let _ = p.bump()
+        Val.Nil
+    } else if tg == T_NAME {
+        let n = match t { .Name(s) => s, _ => "".clone() }
+        let _ = p.bump()
+        if tag(p.peek()) == T_LPAREN {
+            let _ = p.bump()
+            let items = Vec.new<Val>()
+            items.push(Val.Sym(n))
+            let done = false
+            while !done {
+                let k = tag(p.peek())
+                if k == T_RPAREN {
+                    let _ = p.bump()
+                    done = true
+                } else if k == T_COMMA {
+                    let _ = p.bump()
+                } else if k == T_EOF {
+                    fail Err { kind: K_READ, at: p.pos, msg: "" }
+                } else {
+                    let a = p.case_pat()?
+                    items.push(a)
+                }
+            }
+            Val.List(items)
+        } else {
+            Val.Sym(n)
+        }
+    } else {
+        fail Err { kind: K_READ, at: p.pos, msg: "" }
+    }
+}
+
+fn P.case_expr(mut p: P) -> Val fails { Err } {
+    let _ = p.bump()
+    let scrut = p.expr()?
+    let parts = Vec.new<Val>()
+    parts.push(Val.Sym("case".clone()))
+    parts.push(scrut)
+    while tag(p.peek()) == T_WHEN {
+        let _ = p.bump()
+        let pat = p.case_pat()?
+        p.expect(T_THEN)?
+        let body = p.expr()?
+        let br = Vec.new<Val>()
+        br.push(Val.Sym("when".clone()))
+        br.push(pat)
+        br.push(body)
+        parts.push(Val.List(br))
+    }
+    if tag(p.peek()) == T_ELSE {
+        let _ = p.bump()
+        let body = p.expr()?
+        let br = Vec.new<Val>()
+        br.push(Val.Sym("else".clone()))
+        br.push(body)
+        parts.push(Val.List(br))
+    }
+    if parts.len() == 2u64 { fail Err { kind: K_READ, at: p.pos, msg: "" } }
+    Val.List(parts)
+}
+
+fn P.quasi(mut p: P) -> Val fails { Err } {
+    let tg = tag(p.peek())
+    if tg == T_IF {
+        let _ = p.bump()
+        let cond = p.quasi()?
+        p.expect(T_THEN)?
+        let a = p.quasi()?
+        p.expect(T_ELSE)?
+        let b = p.quasi()?
+        op2_if(cond, a, b)
+    } else if tg == T_COND {
+        let _ = p.bump()
+        let parts = Vec.new<Val>()
+        parts.push(Val.Sym("cond".clone()))
+        let done = false
+        while !done {
+            let k = tag(p.peek())
+            if k == T_ELSE {
+                let _ = p.bump()
+                let v = p.quasi()?
+                parts.push(v)
+                done = true
+            } else if k == T_DOT || k == T_EOF || k == T_RPAREN {
+                done = true
+            } else {
+                let c = p.quasi()?
+                p.expect(T_THEN)?
+                let v = p.quasi()?
+                parts.push(c)
+                parts.push(v)
+            }
+        }
+        Val.List(parts)
+    } else if tg == T_COMMA {
+        let _ = p.bump()
+        let inner = p.expr()?
+        op1("unquote".clone(), inner)
+    } else if tg == T_LPAREN {
+        let _ = p.bump()
+        let items = Vec.new<Val>()
+        let done = false
+        while !done {
+            let k = tag(p.peek())
+            if k == T_RPAREN {
+                let _ = p.bump()
+                done = true
+            } else if k == T_EOF {
+                fail Err { kind: K_READ, at: p.pos, msg: "" }
+            } else if k == T_IF {
+                let _ = p.bump()
+                items.push(Val.Sym("if".clone()))
+            } else if k == T_COND {
+                let _ = p.bump()
+                items.push(Val.Sym("cond".clone()))
+            } else {
+                let x = p.quasi()?
+                items.push(x)
+            }
+        }
+        Val.List(items)
+    } else {
+        p.data()?
+    }
+}
+
+fn op2_if(c: Val, a: Val, b: Val) -> Val {
+    let items = Vec.new<Val>()
+    items.push(Val.Sym("if".clone()))
+    items.push(c.clone())
+    items.push(a.clone())
+    items.push(b.clone())
+    Val.List(items)
+}
+
+fn P.data(mut p: P) -> Val fails { Err } {
+    let t = p.peek()
+    let tg = tag(t.clone())
+    if tg == T_LPAREN {
+        let _ = p.bump()
+        let items = Vec.new<Val>()
+        let done = false
+        while !done {
+            let k = tag(p.peek())
+            if k == T_RPAREN {
+                let _ = p.bump()
+                done = true
+            } else if k == T_EOF {
+                fail Err { kind: K_READ, at: p.pos, msg: "" }
+            } else if k == T_COMMA {
+                let _ = p.bump()
+            } else if k == T_DOT {
+                fail Err { kind: K_READ, at: p.pos, msg: "" }
+            } else {
+                let x = p.data()?
+                items.push(x)
+            }
+        }
+        Val.List(items)
+    } else if tg == T_QUOTE {
+        let _ = p.bump()
+        let inner = p.data()?
+        op1("quote".clone(), inner)
+    } else if tg == T_NUM {
+        let _ = p.bump()
+        match t { .Num(i) => Val.Int(i), _ => Val.Nil }
+    } else if tg == T_FLOAT {
+        let _ = p.bump()
+        match t { .Flt(f) => Val.Flt(f), _ => Val.Nil }
+    } else if tg == T_STR {
+        let _ = p.bump()
+        match t { .Str(s) => Val.Str(s), _ => Val.Nil }
+    } else if tg == T_KEY {
+        let _ = p.bump()
+        match t { .Key(k) => Val.Key(k), _ => Val.Nil }
+    } else if tg == T_TRUE {
+        let _ = p.bump()
+        Val.Bool(true)
+    } else if tg == T_FALSE {
+        let _ = p.bump()
+        Val.Bool(false)
+    } else if tg == T_NIL {
+        let _ = p.bump()
+        Val.Nil
+    } else if tg == T_UNDERSCORE {
+        let _ = p.bump()
+        Val.Sym("_".clone())
+    } else if tg == T_ELLIPSIS {
+        let _ = p.bump()
+        Val.Sym("...".clone())
+    } else if tg == T_PIPE || tg == T_EQ || tg == T_LT || tg == T_GT || tg == T_LE || tg == T_GE
+        || tg == T_PLUS || tg == T_MINUS || tg == T_STAR || tg == T_SLASH || tg == T_PERCENT {
+        let _ = p.bump()
+        Val.Sym(op_name(tg))
+    } else if tg == T_NAME {
+        let n = match t { .Name(s) => s, _ => "".clone() }
+        let _ = p.bump()
+        if tag(p.peek()) == T_LPAREN {
+            let _ = p.bump()
+            let items = Vec.new<Val>()
+            items.push(Val.Sym(n))
+            let done = false
+            while !done {
+                let k = tag(p.peek())
+                if k == T_RPAREN {
+                    let _ = p.bump()
+                    done = true
+                } else if k == T_EOF {
+                    fail Err { kind: K_READ, at: p.pos, msg: "" }
+                } else {
+                    let x = p.data()?
+                    items.push(x)
+                }
+            }
+            Val.List(items)
+        } else {
+            Val.Sym(n)
+        }
+    } else {
+        fail Err { kind: K_READ, at: p.pos, msg: "" }
+    }
+}
+
+fn P.call(mut p: P, name: str) -> Val fails { Err } {
+    let _ = p.bump() // (
+    let variadic = p.ar.variadic.contains(name)
+    let args = Vec.new<Val>()
+    match p.ar.arity.lookup(name) {
+        .Some(k) => {
+            if !variadic {
+                while args.len().to_i64() < k {
+                    while tag(p.peek()) == T_COMMA { let _ = p.bump() }
+                    let tg = tag(p.peek())
+                    if tg == T_RPAREN {
+                        if p.stage {
+                            let _ = p.bump()
+                            return mk_call(name, args)
+                        }
+                        fail Err { kind: K_ARITY, at: p.pos, msg: "" }
+                    }
+                    if tg == T_DOT || tg == T_EOF || tg == T_THEN || tg == T_ELSE || tg == T_WHEN {
+                        fail Err { kind: K_ARITY, at: p.pos, msg: "" }
+                    }
+                    let a = p.arg()?
+                    args.push(a)
+                }
+                if tag(p.peek()) == T_RPAREN { let _ = p.bump() }
+                else if starts_primary_tok(p.peek()) { fail Err { kind: K_ARITY, at: p.pos, msg: "" } }
+                return mk_call(name, args)
+            }
+        }
+        .None => {}
+    }
+    let open = true
+    while open {
+        while tag(p.peek()) == T_COMMA { let _ = p.bump() }
+        let tg = tag(p.peek())
+        if tg == T_RPAREN {
+            let _ = p.bump()
+            open = false
+        } else if tg == T_EOF {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        } else if tg == T_DOT || tg == T_THEN || tg == T_ELSE || tg == T_WHEN {
+            fail Err { kind: K_READ, at: p.pos, msg: "" }
+        } else {
+            let a = p.arg()?
+            args.push(a)
+        }
+    }
+    mk_call(name, args)
+}
+
+fn mk_call(name: str, args: Vec<Val>) -> Val {
+    let items = Vec.new<Val>()
+    items.push(Val.Sym(name.clone()))
+    let al = args.len()
+    let a2 = args.clone()
+    let i: u64 = 0u64
+    while i < al {
+        items.push(a2.get(i) ?? Val.Nil)
+        i = i + 1u64
+    }
+    Val.List(items)
+}
+
+fn P.arg(mut p: P) -> Val fails { Err } { p.expr()? }
+
+// ---------------------------------------------------------------- пайпы / плейсхолдеры
+fn contains_sym(v: Val, name: str) -> bool {
+    match v {
+        .Sym(s) => s == name,
+        .List(items) => {
+            let hit = false
+            for it in items {
+                if contains_sym(it.clone(), name) { hit = true }
+            }
+            hit
+        }
+        _ => false,
+    }
+}
+
+fn replace_sym(v: Val, from: str, to: str) -> Val {
+    match v {
+        .Sym(s) => {
+            if s == from { Val.Sym(to.clone()) } else { Val.Sym(s.clone()) }
+        }
+        .List(items) => {
+            let out = Vec.new<Val>()
+            for it in items { out.push(replace_sym(it.clone(), from, to)) }
+            Val.List(out)
+        }
+        _ => v.clone(),
+    }
+}
+
+fn is_head_name(s: str) -> bool {
+    let first_ok = s == "" || is_alpha(s.byte(0u64).to_i64()) || s.byte(0u64).to_i64() == 95
+    let bad = s == "if" || s == "then" || s == "else" || s == "when" || s == "and"
+        || s == "or" || s == "not" || s == "true" || s == "false" || s == "nil"
+        || s == "quote" || s == "lambda" || s == "caps" || s == "dbg"
+    first_ok && !bad && s.len() > 0u64
+}
+
+fn make_lambda(body: Val) -> Val {
+    let items = Vec.new<Val>()
+    items.push(Val.Sym("lambda".clone()))
+    let ps = Vec.new<Val>()
+    ps.push(Val.Sym("__arg".clone()))
+    items.push(Val.List(ps))
+    items.push(body.clone())
+    Val.List(items)
+}
+
+fn attach(value: Val, stage: Val) -> Val {
+    match stage.clone() {
+        .List(items) => {
+            if items.len() > 1u64 {
+                let head = items.get(0u64) ?? Val.Nil
+                let hn = sym_name(head.clone())
+                if match head { .Sym(_) => is_head_name(hn), _ => false } {
+                    let v = Vec.new<Val>()
+                    let v0 = items.get(0u64) ?? Val.Nil
+                    v.push(v0)
+                    let i: u64 = 1u64
+                    while i < items.len() {
+                        let a = items.get(i) ?? Val.Nil
+                        if contains_sym(a.clone(), "_") {
+                            v.push(make_lambda(replace_sym(a.clone(), "_", "__arg")))
+                        } else {
+                            v.push(a.clone())
+                        }
+                        i = i + 1u64
+                    }
+                    v.push(value.clone())
+                    return Val.List(v)
+                }
+            }
+            if contains_sym(stage.clone(), "_") {
+                return apply_lambda_value(make_lambda(replace_sym(stage.clone(), "_", "__arg")), value)
+            }
+            // вызов по символу-голове
+            let h = items.get(0u64) ?? Val.Nil
+            let hn = sym_name(h.clone())
+            if match h { .Sym(_) => is_head_name(hn), _ => false } {
+                let v = Vec.new<Val>()
+                let i: u64 = 0u64
+                while i < items.len() {
+                    v.push(items.get(i) ?? Val.Nil)
+                    i = i + 1u64
+                }
+                v.push(value.clone())
+                Val.List(v)
+            } else {
+                apply_lambda_value(stage.clone(), value)
+            }
+        }
+        _ => {
+            if contains_sym(stage.clone(), "_") {
+                apply_lambda_value(make_lambda(replace_sym(stage.clone(), "_", "__arg")), value)
+            } else {
+                apply_lambda_value(stage.clone(), value)
+            }
+        }
+    }
+}
+
+fn apply_lambda_value(callee: Val, arg: Val) -> Val {
+    let items = Vec.new<Val>()
+    items.push(callee.clone())
+    items.push(arg.clone())
+    Val.List(items)
+}

@@ -1,0 +1,711 @@
+/// Sanguis v2: BREV на Blood 0.0.23. Лексер, прескан арностей, таблица билтинов.
+namespace sanguis
+
+// ---------------------------------------------------------------- ошибки
+@derive(Show)
+pub struct Err { kind: i64, at: u64, msg: str }
+
+const K_LEX: i64 = 1
+const K_READ: i64 = 2
+const K_ARITY: i64 = 3
+const K_UNBOUND: i64 = 4
+const K_TYPE: i64 = 5
+const K_RUNTIME: i64 = 6
+const K_FUEL: i64 = 7
+const K_DEPTH: i64 = 8
+const K_IO: i64 = 9
+const K_CAP: i64 = 10
+const K_LIMIT: i64 = 11
+
+fn err_name(kind: i64) -> str {
+    if kind == K_LEX { "E-LEX" }
+    else if kind == K_READ { "E-READ" }
+    else if kind == K_ARITY { "E-ARITY" }
+    else if kind == K_UNBOUND { "E-UNBOUND" }
+    else if kind == K_TYPE { "E-TYPE" }
+    else if kind == K_RUNTIME { "E-RUNTIME" }
+    else if kind == K_FUEL { "E-FUEL" }
+    else if kind == K_DEPTH { "E-DEPTH" }
+    else if kind == K_IO { "E-IO" }
+    else if kind == K_CAP { "E-CAP" }
+    else if kind == K_LIMIT { "E-LIMIT" }
+    else { "E-OTHER" }
+}
+
+// ---------------------------------------------------------------- токены
+const T_NUM: i64 = 10
+const T_FLOAT: i64 = 11
+const T_STR: i64 = 12
+const T_NAME: i64 = 13
+const T_KEY: i64 = 14
+const T_EOF: i64 = 99
+
+const T_LPAREN: i64 = 20
+const T_RPAREN: i64 = 21
+const T_LBRACKET: i64 = 22
+const T_RBRACKET: i64 = 23
+const T_LBRACE: i64 = 24
+const T_RBRACE: i64 = 25
+const T_QUOTE: i64 = 26
+const T_BACKTICK: i64 = 27
+const T_BACKSLASH: i64 = 28
+const T_COMMA: i64 = 29
+const T_DOT: i64 = 30
+const T_ELLIPSIS: i64 = 31
+const T_PIPE: i64 = 32
+const T_PLUS: i64 = 33
+const T_MINUS: i64 = 34
+const T_STAR: i64 = 35
+const T_SLASH: i64 = 36
+const T_PERCENT: i64 = 37
+const T_EQ: i64 = 38
+const T_LT: i64 = 39
+const T_LE: i64 = 40
+const T_GT: i64 = 41
+const T_GE: i64 = 42
+const T_AND: i64 = 43
+const T_OR: i64 = 44
+const T_NOT: i64 = 45
+const T_WHEN: i64 = 46
+const T_THEN: i64 = 47
+const T_ELSE: i64 = 48
+const T_IF: i64 = 49
+const T_COND: i64 = 50
+const T_TRUE: i64 = 51
+const T_FALSE: i64 = 52
+const T_NIL: i64 = 53
+const T_UNDERSCORE: i64 = 54
+
+pub enum Tok {
+    Num(i64),
+    Flt(f64),
+    Str(str),
+    Name(str),
+    Key(str),
+    Sym(i64),
+    Eof,
+}
+
+pub fn tag(t: Tok) -> i64 {
+    match t {
+        .Num(_) => T_NUM,
+        .Flt(_) => T_FLOAT,
+        .Str(_) => T_STR,
+        .Name(_) => T_NAME,
+        .Key(_) => T_KEY,
+        .Sym(k) => k,
+        .Eof => T_EOF,
+    }
+}
+
+fn is_digit(c: i64) -> bool { c >= 48 && c <= 57 }
+fn is_alpha(c: i64) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn is_name_start(c: i64) -> bool { is_alpha(c) || c == 95 }
+fn is_name_char(c: i64) -> bool { is_alpha(c) || is_digit(c) || c == 95 || c == 63 }
+
+fn single_tag(c: i64) -> i64 {
+    if c == 40 { T_LPAREN }
+    else if c == 41 { T_RPAREN }
+    else if c == 91 { T_LBRACKET }
+    else if c == 93 { T_RBRACKET }
+    else if c == 123 { T_LBRACE }
+    else if c == 125 { T_RBRACE }
+    else if c == 39 { T_QUOTE }
+    else if c == 96 { T_BACKTICK }
+    else if c == 92 { T_BACKSLASH }
+    else if c == 44 { T_COMMA }
+    else if c == 124 { T_PIPE }
+    else if c == 43 { T_PLUS }
+    else if c == 45 { T_MINUS }
+    else if c == 42 { T_STAR }
+    else if c == 47 { T_SLASH }
+    else if c == 37 { T_PERCENT }
+    else if c == 61 { T_EQ }
+    else if c == 60 { T_LT }
+    else if c == 62 { T_GT }
+    else { 0 }
+}
+
+fn word_tok(s: str) -> Tok {
+    if s == "_" { Tok.Sym(T_UNDERSCORE) }
+    else if s == "if" { Tok.Sym(T_IF) }
+    else if s == "cond" { Tok.Sym(T_COND) }
+    else if s == "then" { Tok.Sym(T_THEN) }
+    else if s == "else" { Tok.Sym(T_ELSE) }
+    else if s == "when" { Tok.Sym(T_WHEN) }
+    else if s == "and" { Tok.Sym(T_AND) }
+    else if s == "or" { Tok.Sym(T_OR) }
+    else if s == "not" { Tok.Sym(T_NOT) }
+    else if s == "true" { Tok.Sym(T_TRUE) }
+    else if s == "false" { Tok.Sym(T_FALSE) }
+    else if s == "nil" { Tok.Sym(T_NIL) }
+    else { Tok.Name(s.clone()) }
+}
+
+fn bytes_to_str(bs: std.bytes.Bytes) -> str {
+    try { bs.to_str()? } catch { std.Malformed { .. } => "".clone() }
+}
+
+fn lex(src: str) -> Vec<Tok> fails { Err } {
+    let b = std.bytes.of_str(src)
+    let n = b.len()
+    let out = Vec.new<Tok>()
+    let i: u64 = 0u64
+    while i < n {
+        let c = b.byte(i).to_i64()
+        if c == 10 || c == 32 || c == 9 || c == 13 || c == 11 || c == 12 {
+            i = i + 1u64
+            continue
+        }
+        if c == 35 {
+            while i < n && b.byte(i).to_i64() != 10 { i = i + 1u64 }
+            continue
+        }
+        if is_digit(c) {
+            let is_float = false
+            let start = i
+            while i < n && is_digit(b.byte(i).to_i64()) { i = i + 1u64 }
+            if i + 1u64 < n && b.byte(i).to_i64() == 46 && is_digit(b.byte(i + 1u64).to_i64()) {
+                is_float = true
+                i = i + 1u64
+                while i < n && is_digit(b.byte(i).to_i64()) { i = i + 1u64 }
+            }
+            let bs = std.bytes.Bytes.new()
+            let k = start
+            while k < i {
+                bs.push_byte(b.byte(k))
+                k = k + 1u64
+            }
+            let s = bytes_to_str(bs)
+            if is_float {
+                let f = std.num.parse_f64(s) ?? 0.0
+                out.push(Tok.Flt(f))
+            } else {
+                let v = std.num.parse_i64(s) ?? 0
+                out.push(Tok.Num(v))
+            }
+            continue
+        }
+        if is_name_start(c) {
+            let bs = std.bytes.Bytes.new()
+            while i < n && is_name_char(b.byte(i).to_i64()) {
+                bs.push_byte(b.byte(i))
+                i = i + 1u64
+            }
+            let s = bytes_to_str(bs)
+            out.push(word_tok(s))
+            continue
+        }
+        if c == 34 {
+            i = i + 1u64
+            let bs = std.bytes.Bytes.new()
+            let closed = false
+            while i < n && !closed {
+                let d = b.byte(i).to_i64()
+                if d == 34 {
+                    i = i + 1u64
+                    closed = true
+                } else if d == 92 {
+                    i = i + 1u64
+                    if i < n {
+                        let e = b.byte(i).to_i64()
+                        if e == 110 { bs.push_byte(10u8) }
+                        else if e == 116 { bs.push_byte(9u8) }
+                        else if e == 114 { bs.push_byte(13u8) }
+                        else if e == 48 { bs.push_byte(0u8) }
+                        else if e == 34 { bs.push_byte(34u8) }
+                        else if e == 92 { bs.push_byte(92u8) }
+                        else { fail Err { kind: K_READ, at: i, msg: "" } }
+                        i = i + 1u64
+                    }
+                } else {
+                    bs.push_byte(b.byte(i))
+                    i = i + 1u64
+                }
+            }
+            if !closed { fail Err { kind: K_READ, at: i, msg: "" } }
+            out.push(Tok.Str(bytes_to_str(bs)))
+            continue
+        }
+        if c == 58 {
+            // `:name` — ключ (capability, поле записи)
+            i = i + 1u64
+            let bs = std.bytes.Bytes.new()
+            while i < n && is_name_char(b.byte(i).to_i64()) {
+                bs.push_byte(b.byte(i))
+                i = i + 1u64
+            }
+            if bs.len() == 0u64 { fail Err { kind: K_READ, at: i, msg: "" } }
+            out.push(Tok.Key(bytes_to_str(bs)))
+            continue
+        }
+        if c == 46 {
+            if i + 2u64 < n && b.byte(i + 1u64).to_i64() == 46 && b.byte(i + 2u64).to_i64() == 46 {
+                out.push(Tok.Sym(T_ELLIPSIS))
+                i = i + 3u64
+            } else {
+                out.push(Tok.Sym(T_DOT))
+                i = i + 1u64
+            }
+            continue
+        }
+        if c == 60 && i + 1u64 < n && b.byte(i + 1u64).to_i64() == 61 {
+            out.push(Tok.Sym(T_LE))
+            i = i + 2u64
+            continue
+        }
+        if c == 62 && i + 1u64 < n && b.byte(i + 1u64).to_i64() == 61 {
+            out.push(Tok.Sym(T_GE))
+            i = i + 2u64
+            continue
+        }
+        let k = single_tag(c)
+        if k == 0 { fail Err { kind: K_READ, at: i, msg: "" } }
+        out.push(Tok.Sym(k))
+        i = i + 1u64
+    }
+    out.push(Tok.Eof)
+    out
+}
+
+// ---------------------------------------------------------------- билтины: id, арность, кап
+const CAP_PURE: i64 = 0
+const CAP_FS: i64 = 1
+const CAP_PROC: i64 = 2
+const CAP_TIME: i64 = 3
+const CAP_RAND: i64 = 4
+const CAP_ENV: i64 = 5
+const CAP_NET: i64 = 6
+
+const B_NONE: i64 = 0
+const B_ADD: i64 = 1
+const B_SUB: i64 = 2
+const B_MUL: i64 = 3
+const B_DIV: i64 = 4
+const B_MOD: i64 = 5
+const B_EQ: i64 = 6
+const B_LT: i64 = 7
+const B_LE: i64 = 8
+const B_GT: i64 = 9
+const B_GE: i64 = 10
+const B_NOT: i64 = 11
+const B_LEN: i64 = 12
+const B_LIST: i64 = 13
+const B_NTH: i64 = 14
+const B_PUSH: i64 = 15
+const B_CONS: i64 = 16
+const B_CONCAT: i64 = 17
+const B_REV: i64 = 18
+const B_RANGE: i64 = 19
+const B_MAP: i64 = 20
+const B_FILTER: i64 = 21
+const B_REDUCE: i64 = 22
+const B_DICT: i64 = 23
+const B_GET: i64 = 24
+const B_SET: i64 = 25
+const B_HAS: i64 = 26
+const B_DEL: i64 = 27
+const B_KEYS: i64 = 28
+const B_VALS: i64 = 29
+const B_JSON_PARSE: i64 = 30
+const B_JSON_PRINT: i64 = 31
+const B_ATTEMPT: i64 = 32
+const B_TRY: i64 = 33
+const B_STR: i64 = 34
+const B_JOIN: i64 = 35
+const B_SPLIT: i64 = 36
+const B_UPPER: i64 = 37
+const B_LOWER: i64 = 38
+const B_TRIM: i64 = 39
+const B_FORMAT: i64 = 40
+const B_MIN: i64 = 41
+const B_MAX: i64 = 42
+const B_ABS: i64 = 43
+const B_ROUND: i64 = 44
+const B_FLOOR: i64 = 45
+const B_CEIL: i64 = 46
+const B_SORT: i64 = 47
+const B_CONTAINS: i64 = 48
+const B_STARTS: i64 = 49
+const B_ENDS: i64 = 50
+const B_SLICE: i64 = 51
+const B_REPEAT: i64 = 52
+const B_INDEX_OF: i64 = 53
+const B_MATCHES: i64 = 54
+const B_FIND: i64 = 55
+const B_FIND_ALL: i64 = 56
+const B_REPLACE: i64 = 57
+const B_AND: i64 = 86
+const B_OR: i64 = 87
+const B_PRN: i64 = 58
+const B_PRINTLN: i64 = 59
+const B_PRINT: i64 = 60
+const B_TYPE: i64 = 61
+const B_EVAL: i64 = 62
+const B_IS: i64 = 63
+const B_INT: i64 = 64
+const B_FLOAT: i64 = 65
+const B_ERROR: i64 = 66
+const B_READ: i64 = 67
+const B_LOAD: i64 = 68
+const B_LS: i64 = 69
+const B_GLOB: i64 = 70
+const B_EXISTS: i64 = 71
+const B_IS_DIR: i64 = 72
+const B_IS_FILE: i64 = 73
+const B_MKDIR: i64 = 74
+const B_SIZE: i64 = 75
+const B_BASENAME: i64 = 76
+const B_DIRNAME: i64 = 77
+const B_PATH_JOIN: i64 = 78
+const B_EXT: i64 = 79
+const B_WRITE: i64 = 80
+const B_EXEC: i64 = 81
+const B_NOW: i64 = 82
+const B_RAND: i64 = 83
+const B_ENV: i64 = 84
+const B_ARGS: i64 = 85
+
+fn builtin_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("add".clone())
+    v.push("sub".clone())
+    v.push("mul".clone())
+    v.push("div".clone())
+    v.push("mod".clone())
+    v.push("eq".clone())
+    v.push("lt".clone())
+    v.push("le".clone())
+    v.push("gt".clone())
+    v.push("ge".clone())
+    v.push("not".clone())
+    v.push("len".clone())
+    v.push("list".clone())
+    v.push("nth".clone())
+    v.push("push".clone())
+    v.push("cons".clone())
+    v.push("concat".clone())
+    v.push("rev".clone())
+    v.push("range".clone())
+    v.push("map".clone())
+    v.push("filter".clone())
+    v.push("reduce".clone())
+    v.push("dict".clone())
+    v.push("get".clone())
+    v.push("set".clone())
+    v.push("has".clone())
+    v.push("del".clone())
+    v.push("keys".clone())
+    v.push("vals".clone())
+    v.push("json_parse".clone())
+    v.push("json_print".clone())
+    v.push("attempt".clone())
+    v.push("try".clone())
+    v.push("str".clone())
+    v.push("join".clone())
+    v.push("split".clone())
+    v.push("upper".clone())
+    v.push("lower".clone())
+    v.push("trim".clone())
+    v.push("format".clone())
+    v.push("min".clone())
+    v.push("max".clone())
+    v.push("abs".clone())
+    v.push("round".clone())
+    v.push("floor".clone())
+    v.push("ceil".clone())
+    v.push("sort".clone())
+    v.push("contains?".clone())
+    v.push("starts?".clone())
+    v.push("ends?".clone())
+    v.push("slice".clone())
+    v.push("repeat".clone())
+    v.push("index_of".clone())
+    v.push("matches?".clone())
+    v.push("find".clone())
+    v.push("find_all".clone())
+    v.push("replace".clone())
+    v.push("prn".clone())
+    v.push("println".clone())
+    v.push("print".clone())
+    v.push("type".clone())
+    v.push("eval".clone())
+    v.push("is".clone())
+    v.push("int".clone())
+    v.push("float".clone())
+    v.push("error".clone())
+    v.push("read".clone())
+    v.push("load".clone())
+    v.push("ls".clone())
+    v.push("glob".clone())
+    v.push("exists?".clone())
+    v.push("is_dir?".clone())
+    v.push("is_file?".clone())
+    v.push("mkdir".clone())
+    v.push("size".clone())
+    v.push("basename".clone())
+    v.push("dirname".clone())
+    v.push("path_join".clone())
+    v.push("ext".clone())
+    v.push("write".clone())
+    v.push("exec".clone())
+    v.push("now".clone())
+    v.push("rand".clone())
+    v.push("env".clone())
+    v.push("args".clone())
+    v
+}
+
+pub fn builtin_id(name: str) -> i64 {
+    if name == "+" || name == "add" { B_ADD }
+    else if name == "-" || name == "sub" { B_SUB }
+    else if name == "*" || name == "mul" { B_MUL }
+    else if name == "/" || name == "div" { B_DIV }
+    else if name == "%" || name == "mod" { B_MOD }
+    else if name == "=" || name == "eq" { B_EQ }
+    else if name == "<" || name == "lt" { B_LT }
+    else if name == "<=" || name == "le" { B_LE }
+    else if name == ">" || name == "gt" { B_GT }
+    else if name == ">=" || name == "ge" { B_GE }
+    else if name == "and" { B_AND }
+    else if name == "or" { B_OR }
+    else if name == "add" { B_ADD }
+    else if name == "sub" { B_SUB }
+    else if name == "mul" { B_MUL }
+    else if name == "div" { B_DIV }
+    else if name == "mod" { B_MOD }
+    else if name == "eq" { B_EQ }
+    else if name == "lt" { B_LT }
+    else if name == "le" { B_LE }
+    else if name == "gt" { B_GT }
+    else if name == "ge" { B_GE }
+    else if name == "not" { B_NOT }
+    else if name == "len" { B_LEN }
+    else if name == "list" { B_LIST }
+    else if name == "nth" { B_NTH }
+    else if name == "push" { B_PUSH }
+    else if name == "cons" { B_CONS }
+    else if name == "concat" { B_CONCAT }
+    else if name == "rev" { B_REV }
+    else if name == "range" { B_RANGE }
+    else if name == "map" { B_MAP }
+    else if name == "filter" { B_FILTER }
+    else if name == "reduce" { B_REDUCE }
+    else if name == "dict" { B_DICT }
+    else if name == "get" { B_GET }
+    else if name == "set" { B_SET }
+    else if name == "has" { B_HAS }
+    else if name == "del" { B_DEL }
+    else if name == "keys" { B_KEYS }
+    else if name == "vals" { B_VALS }
+    else if name == "json_parse" { B_JSON_PARSE }
+    else if name == "json_print" { B_JSON_PRINT }
+    else if name == "attempt" { B_ATTEMPT }
+    else if name == "try" { B_TRY }
+    else if name == "str" { B_STR }
+    else if name == "join" { B_JOIN }
+    else if name == "split" { B_SPLIT }
+    else if name == "upper" { B_UPPER }
+    else if name == "lower" { B_LOWER }
+    else if name == "trim" { B_TRIM }
+    else if name == "format" { B_FORMAT }
+    else if name == "min" { B_MIN }
+    else if name == "max" { B_MAX }
+    else if name == "abs" { B_ABS }
+    else if name == "round" { B_ROUND }
+    else if name == "floor" { B_FLOOR }
+    else if name == "ceil" { B_CEIL }
+    else if name == "sort" { B_SORT }
+    else if name == "contains?" { B_CONTAINS }
+    else if name == "starts?" { B_STARTS }
+    else if name == "ends?" { B_ENDS }
+    else if name == "slice" { B_SLICE }
+    else if name == "repeat" { B_REPEAT }
+    else if name == "index_of" { B_INDEX_OF }
+    else if name == "matches?" { B_MATCHES }
+    else if name == "find" { B_FIND }
+    else if name == "find_all" { B_FIND_ALL }
+    else if name == "replace" { B_REPLACE }
+    else if name == "prn" { B_PRN }
+    else if name == "println" { B_PRINTLN }
+    else if name == "print" { B_PRINT }
+    else if name == "type" { B_TYPE }
+    else if name == "eval" { B_EVAL }
+    else if name == "is" { B_IS }
+    else if name == "int" { B_INT }
+    else if name == "float" { B_FLOAT }
+    else if name == "error" { B_ERROR }
+    else if name == "read" { B_READ }
+    else if name == "load" { B_LOAD }
+    else if name == "ls" { B_LS }
+    else if name == "glob" { B_GLOB }
+    else if name == "exists?" { B_EXISTS }
+    else if name == "is_dir?" { B_IS_DIR }
+    else if name == "is_file?" { B_IS_FILE }
+    else if name == "mkdir" { B_MKDIR }
+    else if name == "size" { B_SIZE }
+    else if name == "basename" { B_BASENAME }
+    else if name == "dirname" { B_DIRNAME }
+    else if name == "path_join" { B_PATH_JOIN }
+    else if name == "ext" { B_EXT }
+    else if name == "write" { B_WRITE }
+    else if name == "exec" { B_EXEC }
+    else if name == "now" { B_NOW }
+    else if name == "rand" { B_RAND }
+    else if name == "env" { B_ENV }
+    else if name == "args" { B_ARGS }
+    else { B_NONE }
+}
+
+/// -1 = вариадик, 0 = не билтин (или ноль аргументов у now/rand/args), n>0 = точная
+pub fn builtin_arity_of(id: i64) -> i64 {
+    if id == B_DIV || id == B_MOD || id == B_EQ || id == B_LT || id == B_LE
+        || id == B_GT || id == B_GE || id == B_NTH || id == B_PUSH || id == B_CONS
+        || id == B_CONCAT || id == B_RANGE || id == B_MAP || id == B_FILTER
+        || id == B_GET || id == B_HAS || id == B_DEL
+        || id == B_TRY || id == B_JOIN || id == B_SPLIT
+        || id == B_CONTAINS || id == B_STARTS || id == B_ENDS || id == B_REPEAT
+        || id == B_INDEX_OF || id == B_MATCHES || id == B_FIND || id == B_FIND_ALL
+        || id == B_IS || id == B_WRITE { 2 }
+    else if id == B_NOT || id == B_LEN || id == B_REV || id == B_ATTEMPT
+        || id == B_UPPER || id == B_LOWER || id == B_TRIM || id == B_MIN
+        || id == B_MAX || id == B_ABS || id == B_ROUND || id == B_FLOOR
+        || id == B_CEIL || id == B_SORT || id == B_PRINT
+        || id == B_TYPE || id == B_EVAL || id == B_INT || id == B_FLOAT
+        || id == B_ERROR || id == B_READ || id == B_LOAD || id == B_LS
+        || id == B_GLOB || id == B_EXISTS || id == B_IS_DIR || id == B_IS_FILE
+        || id == B_MKDIR || id == B_SIZE || id == B_BASENAME || id == B_DIRNAME
+        || id == B_EXT || id == B_ENV || id == B_JSON_PARSE || id == B_JSON_PRINT { 1 }
+    else if id == B_REDUCE || id == B_SET || id == B_SLICE || id == B_REPLACE { 3 }
+    else if id == B_ADD || id == B_SUB || id == B_MUL || id == B_LIST
+        || id == B_DICT || id == B_FORMAT || id == B_PRINTLN || id == B_PATH_JOIN
+        || id == B_PRN || id == B_STR { -1 }
+    else if id == B_KEYS || id == B_VALS { 1 }
+    else if id == B_EXEC || id == B_AND || id == B_OR { -1 }
+    else if id == B_NOW || id == B_RAND || id == B_ARGS { 0 }
+    else { 0 }
+}
+
+pub fn builtin_cap_of(id: i64) -> i64 {
+    if id == B_READ || id == B_LOAD || id == B_LS || id == B_GLOB || id == B_EXISTS
+        || id == B_IS_DIR || id == B_IS_FILE || id == B_MKDIR || id == B_SIZE
+        || id == B_BASENAME || id == B_DIRNAME || id == B_PATH_JOIN || id == B_EXT
+        || id == B_WRITE { CAP_FS }
+    else if id == B_EXEC { CAP_PROC }
+    else if id == B_NOW { CAP_TIME }
+    else if id == B_RAND { CAP_RAND }
+    else if id == B_ENV || id == B_ARGS { CAP_ENV }
+    else { CAP_PURE }
+}
+
+// ---------------------------------------------------------------- прескан арностей
+pub struct Arities { arity: Map<str, i64>, variadic: Set<str> }
+
+fn seed_arities() -> Arities {
+    let m = Map.new<str, i64>()
+    let v = Set.new<str>()
+    let names = builtin_names()
+    for nm in names {
+        let id = builtin_id(nm)
+        let k = builtin_arity_of(id)
+        if k == -1 { v.insert(nm.clone()) }
+        else { m.insert(nm.clone(), k) }
+    }
+    // теперь ноль-арные тоже известны парсеру (иначе нужен `)`); seed_arities записывает 0
+    Arities { arity: m, variadic: v }
+}
+
+fn prescan(toks: Vec<Tok>) -> Arities fails { Err } {
+    let ar = seed_arities()
+    let n = toks.len()
+    let i: u64 = 0u64
+    let stmt_start = true
+    while i < n {
+        let t = toks.get(i) ?? Tok.Eof
+        let tg = tag(t.clone())
+        if tg == T_DOT {
+            stmt_start = true
+            i = i + 1u64
+            continue
+        }
+        if tg == T_EOF { break }
+        if !stmt_start {
+            i = i + 1u64
+            continue
+        }
+        stmt_start = false
+        if tg == T_NAME && tag(toks.get(i + 1u64) ?? Tok.Eof) == T_LPAREN {
+            let j = i + 1u64
+            let depth: i64 = 0
+            let params: i64 = 0
+            let variadic = false
+            let alt = false
+            let done = false
+            while !done && j < n {
+                let tj = toks.get(j) ?? Tok.Eof
+                let kj = tag(tj.clone())
+                if kj == T_EOF { done = true }
+                else if kj == T_LPAREN || kj == T_LBRACKET || kj == T_LBRACE {
+                    if depth == 1 {
+                        let attaches = false
+                        if kj == T_LPAREN {
+                            let prev = toks.get(j - 1u64) ?? Tok.Eof
+                            let pt = tag(prev)
+                            attaches = pt == T_NAME || pt == T_UNDERSCORE || pt == T_RPAREN
+                                || pt == T_RBRACKET || pt == T_RBRACE
+                        }
+                        if !attaches && !alt { params = params + 1 }
+                        alt = false
+                    }
+                    depth = depth + 1
+                    j = j + 1u64
+                } else if kj == T_RPAREN || kj == T_RBRACKET || kj == T_RBRACE {
+                    depth = depth - 1
+                    if depth == 0 {
+                        j = j + 1u64
+                        done = true
+                    } else { j = j + 1u64 }
+                } else if depth == 1 {
+                    if kj == T_KEY {
+                        // `:any` — аннотация, не слот; прочие ключи считаются литералами
+                        let is_any = match tj.clone() { .Key(k) => k == "any", _ => false }
+                        if !is_any && !alt { params = params + 1 }
+                        alt = false
+                    } else if kj == T_NAME || kj == T_UNDERSCORE || kj == T_NUM || kj == T_FLOAT
+                        || kj == T_STR || kj == T_TRUE || kj == T_FALSE || kj == T_NIL {
+                        if !alt { params = params + 1 }
+                        alt = false
+                    } else if kj == T_PIPE {
+                        alt = true
+                    } else if kj == T_ELLIPSIS {
+                        variadic = true
+                    }
+                    j = j + 1u64
+                } else { j = j + 1u64 }
+            }
+            if done && depth == 0 && tag(toks.get(j) ?? Tok.Eof) == T_EQ {
+                let name = match t { .Name(s) => s, _ => "".clone() }
+                ar.arity.insert(name.clone(), params)
+                if variadic { ar.variadic.insert(name.clone()) }
+            }
+            i = j
+            continue
+        }
+        i = i + 1u64
+    }
+    ar
+}
+
+pub fn builtin_name_of(id: i64) -> str {
+    let names = builtin_names()
+    let idx = id - 1i64
+    if idx >= 0i64 && idx.to_u64() < names.len() {
+        names.get(idx.to_u64()) ?? "?".clone()
+    } else {
+        "?".clone()
+    }
+}
+
+fn vec_to_str(v: std.Vec<u8>) -> str {
+    std.text.from_utf8(v.clone()) ?? "".clone()
+}

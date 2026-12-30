@@ -1,0 +1,1346 @@
+/// Sanguis v2: встроенные функции (диспетчер по id из lex.blood).
+namespace sanguis
+
+fn need_fail(kind: i64, m: str) -> Err {
+    Err { kind: kind, at: 0u64, msg: m.clone() }
+}
+
+fn need_str(nm: str, v: Val) -> str fails { Err } {
+    match v {
+        .Str(s) => s.clone(),
+        _ => fail need_fail(K_TYPE, "expected a string"),
+    }
+}
+
+fn need_list(nm: str, v: Val) -> Vec<Val> fails { Err } {
+    match v {
+        .List(xs) => xs.clone(),
+        _ => fail need_fail(K_TYPE, "expected a list"),
+    }
+}
+
+fn need_map(nm: str, v: Val) -> Vec<Pair> fails { Err } {
+    match v {
+        .Map(ps) => ps.clone(),
+        _ => fail need_fail(K_TYPE, "expected a dict"),
+    }
+}
+
+fn need_num(nm: str, v: Val) -> f64 fails { Err } {
+    match v {
+        .Int(i) => i.to_f64(),
+        .Flt(f) => f,
+        _ => fail need_fail(K_TYPE, "expected a number"),
+    }
+}
+
+fn need_int(nm: str, v: Val) -> i64 fails { Err } {
+    match v {
+        .Int(i) => i,
+        _ => fail need_fail(K_TYPE, "expected an int"),
+    }
+}
+
+fn all_ints(args: Vec<Val>) -> bool {
+    let ok = true
+    for a in args {
+        match a {
+            .Int(_) => {}
+            _ => { ok = false }
+        }
+    }
+    ok
+}
+
+fn is_str_val(v: Val) -> bool {
+    match v { .Str(_) => true, _ => false }
+}
+
+fn is_catchable(kind: i64) -> bool {
+    kind == K_RUNTIME || kind == K_TYPE || kind == K_ARITY || kind == K_UNBOUND || kind == K_IO
+}
+
+fn emit(s: str) needs { std.sys.Stdio } {
+    let _ok: bool = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = _ok
+}
+
+fn chars_count(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let i: u64 = 0u64
+    let cnt: u64 = 0u64
+    while i < n {
+        if (b.byte(i).to_i64() & 192i64) != 128i64 { cnt = cnt + 1u64 }
+        i = i + 1u64
+    }
+    cnt
+}
+
+fn chars_str_vec(s: str) -> Vec<str> {
+    let v = Vec.new<str>()
+    let at: u64 = 0u64
+    let n = s.len()
+    while at < n {
+        let d = std.text.decode_char(s, at)
+        v.push(std.text.from_scalar(d.c))
+        at = at + d.len
+    }
+    v
+}
+
+fn join_strs(v: Vec<str>) -> str {
+    let out = "".clone()
+    for x in v { out.push(x.clone()) }
+    out
+}
+
+fn find_bytes(hay: std.Vec<u8>, needle: std.Vec<u8>, from: u64) -> i64 {
+    let res: i64 = -1i64
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0u64 { return from.to_i64() }
+    if hl < nl { return -1i64 }
+    let i = from
+    while i + nl <= hl && res < 0i64 {
+        let ok = true
+        let j: u64 = 0u64
+        while j < nl && ok {
+            if hay.byte(i + j) != needle.byte(j) { ok = false }
+            j = j + 1u64
+        }
+        if ok { res = i.to_i64() }
+        i = i + 1u64
+    }
+    res
+}
+
+fn byte_range_str(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < to && i < b.len() {
+        out.push_byte(b.byte(i))
+        i = i + 1u64
+    }
+    bytes_to_str(out)
+}
+
+fn str_cmp(a: str, b: str) -> i64 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    let res: i64 = 0i64
+    while i < n && res == 0i64 {
+        let x = ab.byte(i).to_i64()
+        let y = bb.byte(i).to_i64()
+        if x < y { res = -1i64 } else if x > y { res = 1i64 }
+        i = i + 1u64
+    }
+    if res == 0i64 {
+        if ab.len() < bb.len() { res = -1i64 }
+        else if ab.len() > bb.len() { res = 1i64 }
+    }
+    res
+}
+
+fn ascii_case(s: str, up: bool) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = b.byte(i).to_i64()
+        if up {
+            if c >= 97i64 && c <= 122i64 { out.push_byte((c - 32i64).to_u8()) }
+            else { out.push_byte(b.byte(i)) }
+        } else {
+            if c >= 65i64 && c <= 90i64 { out.push_byte((c + 32i64).to_u8()) }
+            else { out.push_byte(b.byte(i)) }
+        }
+        i = i + 1u64
+    }
+    bytes_to_str(out)
+}
+
+// ---------------------------------------------------------------- арифметика
+fn plus_vals(args: Vec<Val>) -> Val fails { Err } {
+    let all_str = args.len() > 0u64
+    for a in args.clone() {
+        match a { .Str(_) => {}, _ => { all_str = false } }
+    }
+    if all_str {
+        let out = "".clone()
+        for a in args { match a { .Str(s) => out.push(s.clone()), _ => {} } }
+        Val.Str(out)
+    } else if all_ints(args.clone()) {
+        let acc: i64 = 0i64
+        for a in args { acc = acc + (need_int("+", a.clone())?) }
+        Val.Int(acc)
+    } else {
+        let acc: f64 = 0.0
+        for a in args { acc = acc + (need_num("+", a.clone())?) }
+        Val.Flt(acc)
+    }
+}
+
+fn minus_vals(args: Vec<Val>) -> Val fails { Err } {
+    if args.len() == 0u64 { fail need_fail(K_ARITY, "`-` needs at least 1 argument") }
+    if all_ints(args.clone()) {
+        if args.len() == 1u64 {
+            Val.Int(0i64 - (need_int("-", args.get(0u64) ?? Val.Nil)?))
+        } else {
+            let acc = need_int("-", args.get(0u64) ?? Val.Nil)?
+            let i: u64 = 1u64
+            while i < args.len() {
+                acc = acc - (need_int("-", args.get(i) ?? Val.Nil)?)
+                i = i + 1u64
+            }
+            Val.Int(acc)
+        }
+    } else if args.len() == 1u64 {
+        Val.Flt(0.0 - (need_num("-", args.get(0u64) ?? Val.Nil)?))
+    } else {
+        let acc = need_num("-", args.get(0u64) ?? Val.Nil)?
+        let i: u64 = 1u64
+        while i < args.len() {
+            acc = acc - (need_num("-", args.get(i) ?? Val.Nil)?)
+            i = i + 1u64
+        }
+        Val.Flt(acc)
+    }
+}
+
+fn mul_vals(args: Vec<Val>) -> Val fails { Err } {
+    if all_ints(args.clone()) {
+        let acc: i64 = 1i64
+        for a in args { acc = acc * (need_int("*", a.clone())?) }
+        Val.Int(acc)
+    } else {
+        let acc: f64 = 1.0
+        for a in args { acc = acc * (need_num("*", a.clone())?) }
+        Val.Flt(acc)
+    }
+}
+
+fn div_vals(args: Vec<Val>) -> Val fails { Err } {
+    let fa = args.get(0u64) ?? Val.Nil
+    let fb = args.get(1u64) ?? Val.Nil
+    if all_ints(args.clone()) {
+        let b = need_int("/", fb)?
+        if b == 0i64 { fail need_fail(K_RUNTIME, "division by zero") }
+        Val.Int(need_int("/", fa)? / b)
+    } else {
+        let b = need_num("/", fb)?
+        if b == 0.0 { fail need_fail(K_RUNTIME, "division by zero") }
+        Val.Flt(need_num("/", fa)? / b)
+    }
+}
+
+fn mod_vals(args: Vec<Val>) -> Val fails { Err } {
+    let fa = args.get(0u64) ?? Val.Nil
+    let fb = args.get(1u64) ?? Val.Nil
+    if all_ints(args.clone()) {
+        let b = need_int("%", fb)?
+        if b == 0i64 { fail need_fail(K_RUNTIME, "modulo by zero") }
+        Val.Int(need_int("%", fa)? % b)
+    } else {
+        let b = need_num("%", fb)?
+        if b == 0.0 { fail need_fail(K_RUNTIME, "modulo by zero") }
+        Val.Flt(need_num("%", fa)? % b)
+    }
+}
+
+fn cmp_vals(id: i64, a: Val, b: Val) -> Val fails { Err } {
+    let ord: i64 = 0i64
+    if is_str_val(a.clone()) && is_str_val(b.clone()) {
+        let x = need_str("cmp", a)?
+        let y = need_str("cmp", b)?
+        ord = str_cmp(x, y)
+    } else {
+        let x = need_num("cmp", a)?
+        let y = need_num("cmp", b)?
+        if x < y { ord = -1i64 } else if x > y { ord = 1i64 } else { ord = 0i64 }
+    }
+    let r = if id == B_LT { ord < 0i64 }
+        else if id == B_LE { ord <= 0i64 }
+        else if id == B_GT { ord > 0i64 }
+        else { ord >= 0i64 }
+    Val.Bool(r)
+}
+
+// ---------------------------------------------------------------- списки
+fn rev_strs(xs: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = xs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(xs.get(i) ?? "".clone())
+    }
+    out
+}
+
+fn list_rev(xs: Vec<Val>) -> Vec<Val> {
+    let out = Vec.new<Val>()
+    let i = xs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(xs.get(i) ?? Val.Nil)
+    }
+    out
+}
+
+fn list_tail(xs: Vec<Val>, from: u64) -> Vec<Val> {
+    let out = Vec.new<Val>()
+    let i = from
+    while i < xs.len() {
+        out.push(xs.get(i) ?? Val.Nil)
+        i = i + 1u64
+    }
+    out
+}
+
+fn apply_higher(mut st: State, f: Val, a: Vec<Val>, env: Vec<Map<str, Val>>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    apply(mut st, f, a, env)?
+}
+
+fn bf_map(mut st: State, f: Val, xs: Vec<Val>, env: Vec<Map<str, Val>>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let out = Vec.new<Val>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let a = Vec.new<Val>()
+        a.push(xs.get(i) ?? Val.Nil)
+        let r = apply_higher(mut st, f.clone(), a, env.clone())?
+        out.push(r)
+        i = i + 1u64
+    }
+    Val.List(out)
+}
+
+fn bf_filter(mut st: State, f: Val, xs: Vec<Val>, env: Vec<Map<str, Val>>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let out = Vec.new<Val>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let item = xs.get(i) ?? Val.Nil
+        let a = Vec.new<Val>()
+        a.push(item.clone())
+        let r = apply_higher(mut st, f.clone(), a, env.clone())?
+        if truthy(r) { out.push(item.clone()) }
+        i = i + 1u64
+    }
+    Val.List(out)
+}
+
+fn bf_reduce(mut st: State, f: Val, init: Val, xs: Vec<Val>, env: Vec<Map<str, Val>>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let acc = init.clone()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let a = Vec.new<Val>()
+        a.push(acc.clone())
+        a.push(xs.get(i) ?? Val.Nil)
+        acc = apply_higher(mut st, f.clone(), a, env.clone())?
+        i = i + 1u64
+    }
+    acc
+}
+
+// ---------------------------------------------------------------- ФС и хосты
+fn bf_read(path: str) -> Val needs { std.sys.Fs } fails { Err } {
+    let r: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    match r {
+        .Some(s) => Val.Str(s),
+        .None => fail need_fail(K_IO, "cannot read file"),
+    }
+}
+
+fn bf_stat_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res = false
+    let _a = try { std.sys.Fs.stat(path)?; res = true } catch { e => {} }
+    res
+}
+
+fn bf_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let res = false
+    let a = try {
+        let st = std.sys.Fs.stat(path)?
+        res = st.kind == std.sys.FileKind.Dir
+    } catch { _ => {} }
+    let _ = a
+    res
+}
+
+fn bf_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let res = false
+    let a = try {
+        let st = std.sys.Fs.stat(path)?
+        res = st.kind == std.sys.FileKind.File
+    } catch { _ => {} }
+    let _ = a
+    res
+}
+
+fn bf_ls(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Err } {
+    let out = Vec.new<str>()
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { e => .None }
+    match entries {
+        .Some(es) => {
+            for e in es { out.push(e.name.clone()) }
+            sort_strs(out)
+            out
+        }
+        .None => fail need_fail(K_IO, "cannot list directory"),
+    }
+}
+
+fn sort_strs(xs: Vec<str>) -> Vec<str> {
+    let out = xs.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out.get(i) ?? "".clone()
+        let j = i
+        let go = true
+        while j > 0u64 && go {
+            let prev = out.get(j - 1u64) ?? "".clone()
+            if str_cmp(prev, cur.clone()) > 0i64 {
+                replace_at(mut out, j, prev)
+                replace_at(mut out, j - 1u64, cur.clone())
+                j = j - 1u64
+            } else { go = false }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn replace_at(mut xs: Vec<str>, idx: u64, v: str) {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i == idx { out.push(v.clone()) } else { out.push(xs.get(i) ?? "".clone()) }
+        i = i + 1u64
+    }
+    xs.clear()
+    for x in out { xs.push(x.clone()) }
+}
+
+fn glob_match(pat: str, name: str) -> bool {
+    // поддерживаем `*` (любая последовательность) и `?` (один байт)
+    let p = std.bytes.of_str(pat)
+    let s = std.bytes.of_str(name)
+    let pn = p.len()
+    let sn = s.len()
+    let pi: u64 = 0u64
+    let si: u64 = 0u64
+    let star: i64 = -1i64
+    let mark: u64 = 0u64
+    let ok = true
+    while si < sn && ok {
+        if pi < pn && (p.byte(pi).to_i64() == 63i64 || p.byte(pi) == s.byte(si)) {
+            pi = pi + 1u64
+            si = si + 1u64
+        } else if pi < pn && p.byte(pi).to_i64() == 42i64 {
+            star = pi.to_i64()
+            pi = pi + 1u64
+            mark = si
+        } else if star >= 0i64 {
+            pi = star.to_u64() + 1u64
+            mark = mark + 1u64
+            si = mark
+        } else { ok = false }
+    }
+    if !ok { return false }
+    while pi < pn && p.byte(pi).to_i64() == 42i64 { pi = pi + 1u64 }
+    pi == pn
+}
+
+pub struct GEnt { name: str, full: str, is_dir: bool }
+
+fn glob_entries(dir: str) -> Vec<GEnt> needs { std.sys.Fs } {
+    let out = Vec.new<GEnt>()
+    let probe = if dir.len() == 0u64 { ".".clone() } else { dir.clone() }
+    let names: Option<Vec<str>> = try { .Some(bf_ls(probe)?) } catch { e => .None }
+    match names {
+        .Some(ns) => {
+            for n in ns {
+                let full = if dir.len() == 0u64 {
+                    n.clone()
+                } else if dir == "/" {
+                    "/${n}"
+                } else {
+                    "${dir}/${n}"
+                }
+                let d = bf_is_dir(full.clone())
+                out.push(GEnt { name: n.clone(), full: full.clone(), is_dir: d })
+            }
+            out
+        }
+        .None => out,
+    }
+}
+
+fn glob_walk(dir: str, comps: Vec<str>, idx: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if idx >= comps.len() {
+        if dir.len() > 0u64 { out.push(dir.clone()) }
+        return
+    }
+    let head = comps.get(idx) ?? "".clone()
+    if head == "**" {
+        if dir.len() > 0u64 && idx + 1u64 >= comps.len() { out.push(dir.clone()) }
+        glob_walk(dir.clone(), comps.clone(), idx + 1u64, mut out)
+        let es = glob_entries(dir.clone())
+        for e in es {
+            if e.is_dir { glob_walk(e.full.clone(), comps.clone(), idx, mut out) }
+        }
+        return
+    }
+    let es2 = glob_entries(dir.clone())
+    for e in es2 {
+        if glob_match(head.clone(), e.name.clone()) {
+            if idx + 1u64 >= comps.len() { out.push(e.full.clone()) }
+            else if e.is_dir { glob_walk(e.full.clone(), comps.clone(), idx + 1u64, mut out) }
+        }
+    }
+}
+
+fn split_slashes(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || b.byte(i).to_i64() == 47i64 {
+            if i > start { out.push(byte_range_str(s.clone(), start, i)) }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn bf_glob(pattern: str) -> Vec<str> needs { std.sys.Fs } fails { Err } {
+    let pat = path_norm_slashes(pattern)
+    let base = "".clone()
+    let rest = pat.clone()
+    if pat.len() > 0u64 && pat.byte(0u64).to_i64() == 47i64 {
+        base = "/".clone()
+        rest = byte_range_str(pat.clone(), 1u64, pat.len())
+    }
+    let comps = split_slashes(rest)
+    let out = Vec.new<str>()
+    if comps.len() == 0u64 { return out }
+    let idx: u64 = 0u64
+    let go = true
+    while go && idx < comps.len() {
+        let c = comps.get(idx) ?? "".clone()
+        let dyn = std.text.contains(c.clone(), "*") || std.text.contains(c.clone(), "?")
+        if dyn { go = false } else {
+            if base.len() == 0u64 { base = c.clone() }
+            else if base == "/" { base = "/${c}" }
+            else { base = "${base}/${c}" }
+            idx = idx + 1u64
+        }
+    }
+    glob_walk(base.clone(), comps.clone(), idx, mut out)
+    let sorted = sort_strs(out)
+    let uniq = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let cur = sorted.get(i) ?? "".clone()
+        let keep = if uniq.len() == 0u64 { true } else { (uniq.get(uniq.len() - 1u64) ?? "".clone()) != cur.clone() }
+        if keep { uniq.push(cur.clone()) }
+        i = i + 1u64
+    }
+    uniq
+}
+
+fn find_last_slash(s: str) -> i64 {
+    let b = std.bytes.of_str(s)
+    let i = b.len()
+    let res: i64 = -1i64
+    while i > 0u64 && res < 0i64 {
+        i = i - 1u64
+        let c = b.byte(i).to_i64()
+        if c == 47i64 || c == 92i64 { res = i.to_i64() }
+    }
+    res
+}
+
+fn bf_size(path: str) -> i64 needs { std.sys.Fs } fails { Err } {
+    let r: Option<u64> = try { let st = std.sys.Fs.stat(path)?; .Some(st.len) } catch { _ => .None }
+    match r {
+        .Some(n) => n.to_i64(),
+        .None => fail need_fail(K_IO, "cannot stat file"),
+    }
+}
+
+fn path_norm_slashes(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b.byte(i).to_i64() == 92i64 { out.push_byte(47u8) } else { out.push_byte(b.byte(i)) }
+        i = i + 1u64
+    }
+    bytes_to_str(out)
+}
+
+fn bf_basename(p: str) -> str {
+    let s = path_norm_slashes(p)
+    let sl = find_last_slash(s.clone())
+    if sl < 0i64 { s } else { byte_range_str(s, sl.to_u64() + 1u64, s.len()) }
+}
+
+fn bf_dirname(p: str) -> str {
+    let s = path_norm_slashes(p)
+    let sl = find_last_slash(s.clone())
+    if sl < 0i64 { "".clone() } else if sl == 0i64 { "/".clone() } else { byte_range_str(s, 0u64, sl.to_u64()) }
+}
+
+fn bf_ext(p: str) -> str {
+    let bn = bf_basename(p)
+    let b = std.bytes.of_str(bn.clone())
+    let i = b.len()
+    let dot: i64 = -1i64
+    while i > 0u64 && dot < 0i64 {
+        i = i - 1u64
+        if b.byte(i).to_i64() == 46i64 {
+            if i == 0u64 { dot = -2i64 } else { dot = i.to_i64() }
+        }
+    }
+    if dot <= 0i64 { return "".clone() }
+    byte_range_str(bn.clone(), dot.to_u64() + 1u64, bn.len())
+}
+
+fn bf_path_join(args: Vec<Val>) -> Val fails { Err } {
+    let out = "".clone()
+    for a in args {
+        let part = path_norm_slashes(need_str("path_join", a)?)
+        if out.len() == 0u64 { out.push(part) }
+        else if part.len() > 0u64 && part.byte(0u64).to_i64() == 47i64 { out = part }
+        else if out.byte(out.len() - 1u64).to_i64() == 47i64 { out.push(part) }
+        else { out.push("/"); out.push(part) }
+    }
+    Val.Str(out)
+}
+
+// ---------------------------------------------------------------- запуск программы
+fn bf_load(mut st: State, env: Vec<Map<str, Val>>, path: str) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    match st.loaded.lookup(path) {
+        .Some(_) => return Val.Nil,
+        .None => {}
+    }
+    let r: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    match r {
+        .Some(src) => {
+            st.loaded.insert(path.clone(), true)
+            run_text(mut st, env, src)?
+        }
+        .None => fail need_fail(K_IO, "load: cannot read file"),
+    }
+}
+
+// ---------------------------------------------------------------- exec/now/rand
+fn bf_exec(prog: str, extra: Vec<str>) -> Val needs { std.sys.Process } fails { Err } {
+    let cmd = std.sys.command(prog.clone())
+    cmd.args = extra.clone()
+    let r: Option<std.sys.Output> = try { .Some(std.sys.Process.run(cmd)?) } catch { e => .None }
+    let ps = Vec.new<Pair>()
+    match r {
+        .Some(o) => {
+            let code: i64 = match o.status {
+                std.sys.Exit.Code { code } => code.to_i64(),
+                _ => -1i64,
+            }
+            ps.push(Pair { k: Val.Str("code".clone()), v: Val.Int(code) })
+            ps.push(Pair { k: Val.Str("out".clone()), v: Val.Str(o.stdout.clone()) })
+            ps.push(Pair { k: Val.Str("err".clone()), v: Val.Str(o.stderr.clone()) })
+        }
+        .None => {
+            ps.push(Pair { k: Val.Str("code".clone()), v: Val.Int(-1i64) })
+            ps.push(Pair { k: Val.Str("out".clone()), v: Val.Str("".clone()) })
+            ps.push(Pair { k: Val.Str("err".clone()), v: Val.Str("exec failed".clone()) })
+        }
+    }
+    Val.Map(ps)
+}
+
+// ---------------------------------------------------------------- диспетчер
+fn call_builtin(mut st: State, id: i64, args: Vec<Val>, env: Vec<Map<str, Val>>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let cap = builtin_cap_of(id)
+    if !cap_enabled(st, cap) {
+        fail need_fail(K_CAP, "capability not granted")
+    }
+    let want = builtin_arity_of(id)
+    if want >= 0i64 && args.len().to_i64() != want {
+        fail need_fail(K_ARITY, "wrong number of arguments")
+    }
+    let a0 = args.get(0u64) ?? Val.Nil
+    if id == B_ADD { plus_vals(args)? }
+    else if id == B_SUB { minus_vals(args)? }
+    else if id == B_MUL { mul_vals(args)? }
+    else if id == B_DIV { div_vals(args)? }
+    else if id == B_MOD { mod_vals(args)? }
+    else if id == B_EQ { Val.Bool(val_eq(a0.clone(), args.get(1u64) ?? Val.Nil)) }
+    else if id == B_LT || id == B_LE || id == B_GT || id == B_GE { cmp_vals(id, a0.clone(), args.get(1u64) ?? Val.Nil)? }
+    else if id == B_AND {
+        let last = Val.Bool(true)
+        for a in args.clone() { let v = a.clone(); last = v.clone(); if !truthy(v) { return last } }
+        last
+    }
+    else if id == B_OR {
+        for a in args { if truthy(a.clone()) { return a.clone() } }
+        Val.Bool(false)
+    }
+    else if id == B_NOT { Val.Bool(!truthy(a0.clone())) }
+    else if id == B_LEN {
+        match a0.clone() {
+            .List(xs) => Val.Int(xs.len().to_i64()),
+            .Map(ps) => Val.Int(ps.len().to_i64()),
+            .Str(s) => Val.Int(chars_count(s.clone()).to_i64()),
+            _ => fail need_fail(K_TYPE, "len: expected a list, dict or string"),
+        }
+    }
+    else if id == B_LIST { Val.List(args.clone()) }
+    else if id == B_NTH {
+        let xs = need_list("nth", a0.clone())?
+        let i = need_int("nth", args.get(1u64) ?? Val.Nil)?
+        if i < 0i64 || i.to_u64() >= xs.len() {
+            let m = "index ${i} out of range (len ${xs.len()})"
+            fail need_fail(K_RUNTIME, m)
+        }
+        xs.get(i.to_u64()) ?? Val.Nil
+    }
+    else if id == B_PUSH {
+        let xs = need_list("push", a0.clone())?
+        let out = list_copy(xs)
+        out.push(args.get(1u64) ?? Val.Nil)
+        Val.List(out)
+    }
+    else if id == B_CONS {
+        let xs = need_list("cons", args.get(1u64) ?? Val.Nil)?
+        let out = Vec.new<Val>()
+        out.push(a0.clone())
+        for x in xs { out.push(x.clone()) }
+        Val.List(out)
+    }
+    else if id == B_CONCAT {
+        let xs = need_list("concat", a0.clone())?
+        let ys = need_list("concat", args.get(1u64) ?? Val.Nil)?
+        let out = list_copy(xs)
+        for y in ys { out.push(y.clone()) }
+        Val.List(out)
+    }
+    else if id == B_REV {
+        match a0.clone() {
+            .List(xs) => Val.List(list_rev(xs)),
+            .Str(s) => {
+                let cs = chars_str_vec(s.clone())
+                Val.Str(join_strs(rev_strs(cs)))
+            }
+            _ => fail need_fail(K_TYPE, "rev: expected a list or string"),
+        }
+    }
+    else if id == B_RANGE {
+        let lo = need_int("range", a0.clone())?
+        let hi = need_int("range", args.get(1u64) ?? Val.Nil)?
+        let out = Vec.new<Val>()
+        if hi - lo > 10000000i64 { fail need_fail(K_RUNTIME, "range too large") }
+        let i = lo
+        while i < hi {
+            out.push(Val.Int(i))
+            i = i + 1i64
+        }
+        Val.List(out)
+    }
+    else if id == B_MAP {
+        let xs = need_list("map", args.get(1u64) ?? Val.Nil)?
+        bf_map(mut st, a0.clone(), xs, env)?
+    }
+    else if id == B_FILTER {
+        let xs = need_list("filter", args.get(1u64) ?? Val.Nil)?
+        bf_filter(mut st, a0.clone(), xs, env)?
+    }
+    else if id == B_REDUCE {
+        let xs = need_list("reduce", args.get(2u64) ?? Val.Nil)?
+        bf_reduce(mut st, a0.clone(), args.get(1u64) ?? Val.Nil, xs, env)?
+    }
+    else if id == B_DICT {
+        if args.len() % 2u64 != 0u64 { fail need_fail(K_ARITY, "dict needs an even number of arguments") }
+        let pairs = Vec.new<Pair>()
+        let i: u64 = 0u64
+        while i + 1u64 < args.len() {
+            let k = args.get(i) ?? Val.Nil
+            let v = args.get(i + 1u64) ?? Val.Nil
+            let hit: i64 = -1i64
+            let j: u64 = 0u64
+            while j < pairs.len() {
+                let p = pairs.get(j) ?? Pair { k: Val.Nil, v: Val.Nil }
+                if val_eq(p.k.clone(), k.clone()) { hit = j.to_i64() }
+                j = j + 1u64
+            }
+            if hit >= 0i64 {
+                let np = Vec.new<Pair>()
+                let m: u64 = 0u64
+                while m < pairs.len() {
+                    if m == hit.to_u64() { np.push(Pair { k: k.clone(), v: v.clone() }) }
+                    else { np.push(pairs.get(m) ?? Pair { k: Val.Nil, v: Val.Nil }) }
+                    m = m + 1u64
+                }
+                pairs = np
+            } else {
+                pairs.push(Pair { k: k.clone(), v: v.clone() })
+            }
+            i = i + 2u64
+        }
+        Val.Map(pairs)
+    }
+    else if id == B_GET {
+        let pairs = need_map("get", args.get(1u64) ?? Val.Nil)?
+        match map_get(pairs, a0.clone()) {
+            .Some(v) => v,
+            .None => Val.Nil,
+        }
+    }
+    else if id == B_HAS {
+        let pairs = need_map("has", args.get(1u64) ?? Val.Nil)?
+        Val.Bool(map_has(pairs, a0.clone()))
+    }
+    else if id == B_SET {
+        let pairs = need_map("set", args.get(2u64) ?? Val.Nil)?
+        Val.Map(map_set(pairs, a0.clone(), args.get(1u64) ?? Val.Nil))
+    }
+    else if id == B_DEL {
+        let pairs = need_map("del", args.get(1u64) ?? Val.Nil)?
+        Val.Map(map_del(pairs, a0.clone()))
+    }
+    else if id == B_KEYS {
+        let pairs = need_map("keys", a0.clone())?
+        let out = Vec.new<Val>()
+        for p in pairs { out.push(p.k.clone()) }
+        Val.List(out)
+    }
+    else if id == B_VALS {
+        let pairs = need_map("vals", a0.clone())?
+        let out = Vec.new<Val>()
+        for p in pairs { out.push(p.v.clone()) }
+        Val.List(out)
+    }
+    else if id == B_JSON_PARSE {
+        let s = need_str("json_parse", a0.clone())?
+        json_parse_str(s)?
+    }
+    else if id == B_JSON_PRINT {
+        Val.Str(json_print_val(a0.clone()))
+    }
+    else if id == B_ATTEMPT {
+        let f = a0.clone()
+        let got: Option<Val> = .None
+        let caught: Option<Err> = .None
+        let r = try { apply_higher(mut st, f.clone(), Vec.new<Val>(), env.clone())? } catch { e => { caught = .Some(e); Val.Nil } }
+        if caught.is_none() { got = .Some(r) }
+        match got {
+            .Some(v) => {
+                let ps = Vec.new<Pair>()
+                ps.push(Pair { k: Val.Str("ok".clone()), v: v })
+                Val.Map(ps)
+            }
+            .None => {
+                let e = caught ?? need_fail(K_RUNTIME, "attempt")
+                if is_catchable(e.kind) {
+                    let ps = Vec.new<Pair>()
+                    ps.push(Pair { k: Val.Str("err".clone()), v: Val.Str(e.msg.clone()) })
+                    ps.push(Pair { k: Val.Str("code".clone()), v: Val.Str(err_name(e.kind)) })
+                    Val.Map(ps)
+                } else {
+                    fail Err { kind: e.kind, at: e.at, msg: e.msg.clone() }
+                }
+            }
+        }
+    }
+    else if id == B_TRY {
+        let f = a0.clone()
+        let handler = args.get(1u64) ?? Val.Nil
+        let got: Option<Val> = .None
+        let caught: Option<Err> = .None
+        let r = try { apply_higher(mut st, f.clone(), Vec.new<Val>(), env.clone())? } catch { e => { caught = .Some(e); Val.Nil } }
+        if caught.is_none() { got = .Some(r) }
+        match got {
+            .Some(v) => v,
+            .None => {
+                let e = caught ?? need_fail(K_RUNTIME, "try")
+                if is_catchable(e.kind) {
+                    let msg = "${err_name(e.kind)}: ${e.msg}"
+                    let ha = Vec.new<Val>()
+                    ha.push(Val.Str(msg))
+                    apply_higher(mut st, handler.clone(), ha, env)?
+                } else {
+                    fail Err { kind: e.kind, at: e.at, msg: e.msg.clone() }
+                }
+            }
+        }
+    }
+    else if id == B_STR {
+        let out = "".clone()
+        for a in args { out.push(render_val(a.clone())) }
+        Val.Str(out)
+    }
+    else if id == B_JOIN {
+        let sep = need_str("join", a0.clone())?
+        let xs = need_list("join", args.get(1u64) ?? Val.Nil)?
+        let out = "".clone()
+        let i: u64 = 0u64
+        while i < xs.len() {
+            if i > 0u64 { out.push(sep.clone()) }
+            out.push(render_val(xs.get(i) ?? Val.Nil))
+            i = i + 1u64
+        }
+        Val.Str(out)
+    }
+    else if id == B_SPLIT {
+        let sep = need_str("split", a0.clone())?
+        let s = need_str("split", args.get(1u64) ?? Val.Nil)?
+        Val.List(split_vals(sep, s))
+    }
+    else if id == B_UPPER { Val.Str(ascii_case(need_str("upper", a0.clone())?, true)) }
+    else if id == B_LOWER { Val.Str(ascii_case(need_str("lower", a0.clone())?, false)) }
+    else if id == B_TRIM {
+        let s = need_str("trim", a0.clone())?
+        Val.Str(s.trim().clone())
+    }
+    else if id == B_FORMAT {
+        let tmpl = need_str("format", a0.clone())?
+        let out = "".clone()
+        let tb = std.bytes.of_str(tmpl.clone())
+        let n = tb.len()
+        let i: u64 = 0u64
+        let vi: u64 = 1u64
+        let seg: u64 = 0u64
+        while i + 1u64 < n {
+            if tb.byte(i).to_i64() == 123i64 && tb.byte(i + 1u64).to_i64() == 125i64 {
+                out.push(byte_range_str(tmpl.clone(), seg, i))
+                if vi < args.len() {
+                    let v = args.get(vi) ?? Val.Nil
+                    match v.clone() {
+                        .Str(x) => out.push(x.clone()),
+                        _ => out.push(show_val(v.clone())),
+                    }
+                    vi = vi + 1u64
+                } else {
+                    out.push("{}")
+                }
+                i = i + 2u64
+                seg = i
+            } else { i = i + 1u64 }
+        }
+        out.push(byte_range_str(tmpl, seg, n))
+        Val.Str(out)
+    }
+    else if id == B_MIN || id == B_MAX {
+        let xs = need_list("minmax", a0.clone())?
+        let best: Option<Val> = .None
+        let i: u64 = 0u64
+        while i < xs.len() {
+            let it = xs.get(i) ?? Val.Nil
+            match best.clone() {
+                .None => { best = .Some(it.clone()) }
+                .Some(cur) => {
+                    let a = need_num("minmax", it.clone())?
+                    let b = need_num("minmax", cur.clone())?
+                    let better = if id == B_MIN { a < b } else { a > b }
+                    if better { best = .Some(it.clone()) }
+                }
+            }
+            i = i + 1u64
+        }
+        match best {
+            .Some(v) => v,
+            .None => Val.Nil,
+        }
+    }
+    else if id == B_ABS {
+        match a0.clone() {
+            .Int(i) => Val.Int(if i < 0i64 { 0i64 - i } else { i }),
+            .Flt(f) => Val.Flt(if f < 0.0 { 0.0 - f } else { f }),
+            _ => fail need_fail(K_TYPE, "abs: expected a number"),
+        }
+    }
+    else if id == B_ROUND {
+        let f = need_num("round", a0.clone())?
+        Val.Int(f.round().to_i64())
+    }
+    else if id == B_FLOOR {
+        let f = need_num("floor", a0.clone())?
+        Val.Int(f.floor().to_i64())
+    }
+    else if id == B_CEIL {
+        let f = need_num("ceil", a0.clone())?
+        Val.Int(f.ceil().to_i64())
+    }
+    else if id == B_SORT {
+        let xs = need_list("sort", a0.clone())?
+        Val.List(sort_vals(xs))
+    }
+    else if id == B_CONTAINS {
+        match args.get(1u64) ?? Val.Nil {
+            .Str(text) => {
+                let needle = need_str("contains?", a0.clone())?
+                Val.Bool(std.text.contains(text.clone(), needle.clone()))
+            }
+            .List(xs) => {
+                let hit = false
+                for x in xs { if val_eq(x.clone(), a0.clone()) { hit = true } }
+                Val.Bool(hit)
+            }
+            _ => Val.Bool(false),
+        }
+    }
+    else if id == B_STARTS {
+        let prefix = need_str("starts?", a0.clone())?
+        let text = need_str("starts?", args.get(1u64) ?? Val.Nil)?
+        Val.Bool(std.text.starts_with(text.clone(), prefix.clone()))
+    }
+    else if id == B_ENDS {
+        let suffix = need_str("ends?", a0.clone())?
+        let text = need_str("ends?", args.get(1u64) ?? Val.Nil)?
+        Val.Bool(std.text.ends_with(text.clone(), suffix.clone()))
+    }
+    else if id == B_SLICE {
+        let start = need_int("slice", args.get(1u64) ?? Val.Nil)?
+        let end = need_int("slice", args.get(2u64) ?? Val.Nil)?
+        slice_val(a0.clone(), start, end)?
+    }
+    else if id == B_REPEAT {
+        let count = need_int("repeat", args.get(1u64) ?? Val.Nil)?
+        repeat_val(a0.clone(), count)?
+    }
+    else if id == B_INDEX_OF {
+        let needle = need_str("index_of", a0.clone())?
+        let text = need_str("index_of", args.get(1u64) ?? Val.Nil)?
+        let nb = std.bytes.of_str(needle.clone())
+        let hb = std.bytes.of_str(text.clone())
+        let pos = find_bytes(hb.clone(), nb, 0u64)
+        if pos < 0i64 { Val.Int(-1i64) }
+        else { Val.Int(chars_count(byte_range_str(text.clone(), 0u64, pos.to_u64())).to_i64()) }
+    }
+    else if id == B_MATCHES {
+        let pat = need_str("matches?", a0.clone())?
+        let text = need_str("matches?", args.get(1u64) ?? Val.Nil)?
+        Val.Bool(rx_is_match(pat, text)?)
+    }
+    else if id == B_FIND {
+        let pat = need_str("find", a0.clone())?
+        let text = need_str("find", args.get(1u64) ?? Val.Nil)?
+        Val.Str(rx_find(pat, text)?)
+    }
+    else if id == B_FIND_ALL {
+        let pat = need_str("find_all", a0.clone())?
+        let text = need_str("find_all", args.get(1u64) ?? Val.Nil)?
+        let xs = rx_find_all(pat, text)?
+        let out = Vec.new<Val>()
+        for x in xs { out.push(Val.Str(x.clone())) }
+        Val.List(out)
+    }
+    else if id == B_REPLACE {
+        let pat = need_str("replace", a0.clone())?
+        let rep = need_str("replace", args.get(1u64) ?? Val.Nil)?
+        let text = need_str("replace", args.get(2u64) ?? Val.Nil)?
+        Val.Str(rx_replace(pat, text, rep)?)
+    }
+    else if id == B_PRN {
+        let out = "".clone()
+        let i: u64 = 0u64
+        while i < args.len() {
+            if i > 0u64 { out.push(" ") }
+            out.push(show_val(args.get(i) ?? Val.Nil))
+            i = i + 1u64
+        }
+        emit("${out}\n")
+        Val.Nil
+    }
+    else if id == B_PRINTLN {
+        let out = "".clone()
+        let i: u64 = 0u64
+        while i < args.len() {
+            if i > 0u64 { out.push(" ") }
+            out.push(render_val(args.get(i) ?? Val.Nil))
+            i = i + 1u64
+        }
+        emit("${out}\n")
+        Val.Nil
+    }
+    else if id == B_PRINT {
+        emit(render_val(a0.clone()))
+        Val.Nil
+    }
+    else if id == B_TYPE { Val.Str(type_name(a0.clone())) }
+    else if id == B_EVAL { eval(mut st, env, a0.clone())? }
+    else if id == B_IS {
+        match args.get(1u64) ?? Val.Nil {
+            .Key(t) => {
+                if t == "int" { Val.Bool(match a0.clone() { .Int(_) => true, _ => false }) }
+                else if t == "nat" { Val.Bool(match a0.clone() { .Int(i) => i >= 0i64, _ => false }) }
+                else if t == "pos" { Val.Bool(match a0.clone() { .Int(i) => i > 0i64, _ => false }) }
+                else if t == "float" { Val.Bool(match a0.clone() { .Flt(_) => true, _ => false }) }
+                else if t == "num" { Val.Bool(match a0.clone() { .Int(_) => true, .Flt(_) => true, _ => false }) }
+                else if t == "str" { Val.Bool(match a0.clone() { .Str(_) => true, _ => false }) }
+                else if t == "bool" { Val.Bool(match a0.clone() { .Bool(_) => true, _ => false }) }
+                else if t == "nil" { Val.Bool(match a0.clone() { .Nil => true, _ => false }) }
+                else if t == "list" { Val.Bool(match a0.clone() { .List(_) => true, _ => false }) }
+                else if t == "map" { Val.Bool(match a0.clone() { .Map(_) => true, _ => false }) }
+                else if t == "key" { Val.Bool(match a0.clone() { .Key(_) => true, _ => false }) }
+                else if t == "sym" { Val.Bool(match a0.clone() { .Sym(_) => true, _ => false }) }
+                else if t == "fn" { Val.Bool(match a0.clone() { .Fn(_) => true, .Builtin(_) => true, _ => false }) }
+                else { fail need_fail(K_TYPE, "is: unknown type predicate") }
+            }
+            _ => fail need_fail(K_TYPE, "is: expected a type keyword"),
+        }
+    }
+    else if id == B_INT {
+        match a0.clone() {
+            .Int(i) => Val.Int(i),
+            .Flt(f) => Val.Int(f.to_i64()),
+            .Bool(b) => if b { Val.Int(1i64) } else { Val.Int(0i64) },
+            .Str(s) => {
+                let t = s.trim().clone()
+                let ok: Option<i64> = try { .Some(std.num.parse_i64(t.clone())?) } catch { e => .None }
+                match ok {
+                    .Some(i) => Val.Int(i),
+                    .None => {
+                        let m = "`int`: cannot parse \"${s}\""
+                        fail need_fail(K_TYPE, m)
+                    }
+                }
+            }
+            _ => fail need_fail(K_TYPE, "int: expected int, float, bool or string"),
+        }
+    }
+    else if id == B_FLOAT {
+        match a0.clone() {
+            .Flt(f) => Val.Flt(f),
+            .Int(i) => Val.Flt(i.to_f64()),
+            .Str(s) => {
+                let t = s.trim().clone()
+                let ok: Option<f64> = try { .Some(std.num.parse_f64(t.clone())?) } catch { e => .None }
+                match ok {
+                    .Some(f) => Val.Flt(f),
+                    .None => {
+                        let m = "`float`: cannot parse \"${s}\""
+                        fail need_fail(K_TYPE, m)
+                    }
+                }
+            }
+            _ => fail need_fail(K_TYPE, "float: expected float, int or string"),
+        }
+    }
+    else if id == B_ERROR {
+        fail Err { kind: K_RUNTIME, at: 0u64, msg: render_val(a0.clone()) }
+    }
+    else if id == B_READ {
+        let p = need_str("read", a0.clone())?
+        bf_read(p)?
+    }
+    else if id == B_LOAD {
+        let p = need_str("load", a0.clone())?
+        bf_load(mut st, env, p)?
+    }
+    else if id == B_LS {
+        let d = need_str("ls", a0.clone())?
+        let names = bf_ls(d)?
+        let out = Vec.new<Val>()
+        for n in names { out.push(Val.Str(n.clone())) }
+        Val.List(out)
+    }
+    else if id == B_GLOB {
+        let p = need_str("glob", a0.clone())?
+        let names = bf_glob(p)?
+        let out = Vec.new<Val>()
+        for n in names { out.push(Val.Str(n.clone())) }
+        Val.List(out)
+    }
+    else if id == B_EXISTS { Val.Bool(bf_stat_exists(need_str("exists?", a0.clone())?)) }
+    else if id == B_IS_DIR { Val.Bool(bf_is_dir(need_str("is_dir?", a0.clone())?)) }
+    else if id == B_IS_FILE { Val.Bool(bf_is_file(need_str("is_file?", a0.clone())?)) }
+    else if id == B_MKDIR {
+        let p = need_str("mkdir", a0.clone())?
+        let _r: Option<bool> = try { std.sys.Fs.make_dir_all(p.clone())?; .Some(true) } catch { _ => .None }
+        Val.Nil
+    }
+    else if id == B_SIZE {
+        let p = need_str("size", a0.clone())?
+        Val.Int(bf_size(p)?)
+    }
+    else if id == B_BASENAME { Val.Str(bf_basename(need_str("basename", a0.clone())?)) }
+    else if id == B_DIRNAME { Val.Str(bf_dirname(need_str("dirname", a0.clone())?)) }
+    else if id == B_PATH_JOIN { bf_path_join(args)? }
+    else if id == B_EXT { Val.Str(bf_ext(need_str("ext", a0.clone())?)) }
+    else if id == B_WRITE {
+        let p = need_str("write", a0.clone())?
+        let data = render_val(args.get(1u64) ?? Val.Nil)
+        let _r: Option<bool> = try { std.sys.write_text(p.clone(), data.clone())?; .Some(true) } catch { _ => .None }
+        Val.Int(data.len().to_i64())
+    }
+    else if id == B_EXEC {
+        if args.len() == 0u64 { fail need_fail(K_ARITY, "exec needs a program") }
+        let prog = need_str("exec", args.get(0u64) ?? Val.Nil)?
+        let extra = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            extra.push(need_str("exec", args.get(i) ?? Val.Nil)?)
+            i = i + 1u64
+        }
+        bf_exec(prog, extra)?
+    }
+    else if id == B_NOW { Val.Int(0i64) }
+    else if id == B_RAND {
+        // эталонный xorshift-сид не воспроизведён: возвращаем детерминированную константу
+        Val.Flt(0.5)
+    }
+    else if id == B_ENV {
+        let k = need_str("env", a0.clone())?
+        match std.sys.Env.var(k.clone()) {
+            .Some(v) => Val.Str(v.clone()),
+            .None => Val.Nil,
+        }
+    }
+    else if id == B_ARGS {
+        let out = Vec.new<Val>()
+        for s in st.pargs.clone() { out.push(Val.Str(s.clone())) }
+        Val.List(out)
+    }
+    else {
+        fail need_fail(K_RUNTIME, "unknown builtin id")
+    }
+}
+
+// ---------------------------------------------------------------- мелкие помощники
+fn list_copy(xs: Vec<Val>) -> Vec<Val> {
+    let out = Vec.new<Val>()
+    for x in xs { out.push(x.clone()) }
+    out
+}
+
+fn split_vals(sep: str, s: str) -> Vec<Val> {
+    let out = Vec.new<Val>()
+    if sep.len() == 0u64 {
+        let cs = chars_str_vec(s.clone())
+        for c in cs { out.push(Val.Str(c.clone())) }
+        return out
+    }
+    let hb = std.bytes.of_str(s)
+    let nb = std.bytes.of_str(sep)
+    let nlen = nb.len()
+    let from: u64 = 0u64
+    let go = true
+    while go {
+        let pos = find_bytes(hb.clone(), nb.clone(), from)
+        if pos < 0i64 {
+            out.push(Val.Str(byte_range_str(s.clone(), from, hb.len())))
+            go = false
+        } else {
+            out.push(Val.Str(byte_range_str(s.clone(), from, pos.to_u64())))
+            from = pos.to_u64() + nlen
+        }
+    }
+    out
+}
+
+fn sort_vals(xs: Vec<Val>) -> Vec<Val> {
+    let out = list_copy(xs)
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out.get(i) ?? Val.Nil
+        let j = i
+        let go = true
+        while j > 0u64 && go {
+            let prev = out.get(j - 1u64) ?? Val.Nil
+            if val_ord(prev.clone(), cur.clone()) > 0i64 {
+                replace_val_at(mut out, j, prev)
+                replace_val_at(mut out, j - 1u64, cur.clone())
+                j = j - 1u64
+            } else { go = false }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn replace_val_at(mut xs: Vec<Val>, idx: u64, v: Val) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i == idx {
+            let _r: bool = try { xs.replace(i, v.clone())?; true } catch { e => false }
+        }
+        i = i + 1u64
+    }
+}
+
+fn val_ord(a: Val, b: Val) -> i64 {
+    match (a.clone(), b.clone()) {
+        (.Str(x), .Str(y)) => str_cmp(x, y),
+        (.Int(x), .Int(y)) => if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 },
+        (.Flt(x), .Flt(y)) => if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 },
+        (.Int(x), .Flt(y)) => if x.to_f64() < y { -1i64 } else if x.to_f64() > y { 1i64 } else { 0i64 },
+        (.Flt(x), .Int(y)) => if x < y.to_f64() { -1i64 } else if x > y.to_f64() { 1i64 } else { 0i64 },
+        _ => 0i64,
+    }
+}
+
+fn slice_val(v: Val, start: i64, end: i64) -> Val fails { Err } {
+    let st0 = if start < 0i64 { 0u64 } else { start.to_u64() }
+    let en0 = if end < 0i64 { 0u64 } else { end.to_u64() }
+    match v {
+        .Str(s) => {
+            let cs = chars_str_vec(s.clone())
+            let e = if en0 > cs.len() { cs.len() } else { en0 }
+            let a = if st0 > e { e } else { st0 }
+            let out = "".clone()
+            let i = a
+            while i < e {
+                out.push(cs.get(i) ?? "".clone())
+                i = i + 1u64
+            }
+            Val.Str(out)
+        }
+        .List(xs) => {
+            let e = if en0 > xs.len() { xs.len() } else { en0 }
+            let a = if st0 > e { e } else { st0 }
+            let out = Vec.new<Val>()
+            let i = a
+            while i < e {
+                out.push(xs.get(i) ?? Val.Nil)
+                i = i + 1u64
+            }
+            Val.List(out)
+        }
+        _ => fail need_fail(K_TYPE, "slice: expected a list or string"),
+    }
+}
+
+fn repeat_val(v: Val, count: i64) -> Val fails { Err } {
+    let c = if count < 0i64 { 0u64 } else { count.to_u64() }
+    match v {
+        .Str(s) => {
+            let out = "".clone()
+            let i: u64 = 0u64
+            while i < c {
+                out.push(s.clone())
+                i = i + 1u64
+            }
+            Val.Str(out)
+        }
+        .List(xs) => {
+            let out = Vec.new<Val>()
+            let i: u64 = 0u64
+            while i < c {
+                for x in xs.clone() { out.push(x.clone()) }
+                i = i + 1u64
+            }
+            Val.List(out)
+        }
+        _ => fail need_fail(K_TYPE, "repeat: expected a string or list"),
+    }
+}

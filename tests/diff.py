@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diff-раннер: сравнивает stdout `brev run FILE` (Rust-эталон) и `brev.exe run FILE` (Blood-порт).
+"""Diff-раннер: сравнивает stdout `brev run FILE` (Rust-эталон) и `sanguis.exe run FILE` (Blood-порт).
 
 Rust-эталон: env BREV_REF=/path/to/brev(.exe) — или собери сам:
   git clone https://github.com/kostyk348/brev && cd brev && cargo build --release
@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PORT = ROOT / "target" / "brev.exe"
+PORT = ROOT / "target" / "sanguis.exe"
 
 
 def find_ref():

@@ -1,0 +1,340 @@
+/// Sanguis v2: точный порт regex-движка эталона (crates/brev-core/src/rx.rs).
+/// Диалект: `.` `*` `+` `?` классы `[abc]` `[a-z]` `[^...]` `\d \w \s \D \W \S`, `^` `$`
+/// (построчные: начало/конец строки). Групп, `|`, ленивых квантификаторов нет.
+namespace sanguis
+
+pub struct RxR { lo: u32, hi: u32 }
+
+pub enum RxItem {
+    Ch(u32),
+    Any,
+    Class(Vec<RxR>, bool),
+    Start,
+    End,
+}
+
+pub enum RxNode {
+    Single(RxItem),
+    Star(RxItem),
+    Plus(RxItem),
+    Opt(RxItem),
+}
+
+fn dbg_quote(s: str) -> str {
+    let out = "\"".clone()
+    let xt = utf8_decode(s)
+    for c in xt.cps {
+        if c == 34u32 { out.push("\\\"") }
+        else if c == 92u32 { out.push("\\\\") }
+        else if c == 10u32 { out.push("\\n") }
+        else if c == 13u32 { out.push("\\r") }
+        else if c == 9u32 { out.push("\\t") }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+fn rx_err(pat: str, detail: str) -> Err {
+    Err { kind: K_RUNTIME, at: 0u64, msg: "регэксп ${dbg_quote(pat.clone())}: ${detail}" }
+}
+
+fn rx_ranges(kind: u32) -> Vec<RxR> {
+    let v = Vec.new<RxR>()
+    if kind == 100u32 {
+        v.push(RxR { lo: 48u32, hi: 57u32 })
+    } else if kind == 119u32 {
+        v.push(RxR { lo: 97u32, hi: 122u32 })
+        v.push(RxR { lo: 65u32, hi: 90u32 })
+        v.push(RxR { lo: 48u32, hi: 57u32 })
+        v.push(RxR { lo: 95u32, hi: 95u32 })
+    } else {
+        v.push(RxR { lo: 32u32, hi: 32u32 })
+        v.push(RxR { lo: 9u32, hi: 9u32 })
+        v.push(RxR { lo: 10u32, hi: 10u32 })
+        v.push(RxR { lo: 13u32, hi: 13u32 })
+    }
+    v
+}
+
+fn rx_shorthand(letter: u32) -> Option<RxItem> {
+    let lower = if letter >= 65u32 && letter <= 90u32 { letter + 32u32 } else { letter }
+    if lower == 100u32 || lower == 119u32 || lower == 115u32 {
+        let neg = letter >= 65u32 && letter <= 90u32
+        .Some(RxItem.Class(rx_ranges(lower), neg))
+    } else {
+        .None
+    }
+}
+
+fn rx_compile(pat: str) -> Vec<RxNode> fails { Err } {
+    let xt = utf8_decode(pat.clone())
+    let chars = xt.cps.clone()
+    let n = chars.len()
+    let nodes = Vec.new<RxNode>()
+    let i: u64 = 0u64
+    while i < n {
+        let c = chars.get(i) ?? 0u32
+        if c == 94u32 {
+            nodes.push(RxNode.Single(RxItem.Start))
+            i = i + 1u64
+            continue
+        }
+        if c == 36u32 {
+            nodes.push(RxNode.Single(RxItem.End))
+            i = i + 1u64
+            continue
+        }
+        let item: RxItem = RxItem.Any
+        if c == 46u32 {
+            item = RxItem.Any
+        } else if c == 92u32 {
+            i = i + 1u64
+            if i >= n { fail rx_err(pat.clone(), "шаблон кончается на `\\`") }
+            let esc = chars.get(i) ?? 0u32
+            match rx_shorthand(esc) {
+                .Some(cl) => { item = cl.clone() }
+                .None => { item = RxItem.Ch(esc) }
+            }
+        } else if c == 91u32 {
+            i = i + 1u64
+            let neg = i < n && (chars.get(i) ?? 0u32) == 94u32
+            if neg { i = i + 1u64 }
+            let ranges = Vec.new<RxR>()
+            while i < n && (chars.get(i) ?? 0u32) != 93u32 {
+                let start = chars.get(i) ?? 0u32
+                if i + 1u64 < n && (chars.get(i + 1u64) ?? 0u32) == 45u32 {
+                    if i + 2u64 >= n { fail rx_err(pat.clone(), "класс кончается на `-`") }
+                    let en = chars.get(i + 2u64) ?? 0u32
+                    ranges.push(RxR { lo: start, hi: en })
+                    i = i + 3u64
+                } else {
+                    ranges.push(RxR { lo: start, hi: start })
+                    i = i + 1u64
+                }
+            }
+            if i >= n { fail rx_err(pat.clone(), "класс `[` не закрыт") }
+            item = RxItem.Class(ranges, neg)
+        } else {
+            item = RxItem.Ch(c)
+        }
+        // квантификатор применяется к предыдущему item
+        let q = if i + 1u64 < n { chars.get(i + 1u64) ?? 0u32 } else { 0u32 }
+        if q == 42u32 {
+            nodes.push(RxNode.Star(item.clone()))
+            i = i + 2u64
+        } else if q == 43u32 {
+            nodes.push(RxNode.Plus(item.clone()))
+            i = i + 2u64
+        } else if q == 63u32 {
+            nodes.push(RxNode.Opt(item.clone()))
+            i = i + 2u64
+        } else {
+            nodes.push(RxNode.Single(item.clone()))
+            i = i + 1u64
+        }
+    }
+    nodes
+}
+
+fn rx_item_match(item: RxItem, ch: u32, at_start: bool, at_end: bool) -> bool {
+    match item {
+        RxItem.Ch(x) => x == ch,
+        RxItem.Any => ch != 10u32,
+        RxItem.Class(ranges, neg) => {
+            let inside = false
+            for r in ranges {
+                if ch >= r.lo && ch <= r.hi { inside = true }
+            }
+            if neg { !inside } else { inside }
+        }
+        RxItem.Start => at_start,
+        RxItem.End => at_end,
+    }
+}
+
+fn rx_attempt(nodes: Vec<RxNode>, text: Vec<u32>, pos: u64, from: u64, item: RxItem) -> Option<u64> {
+    let n = text.len()
+    if pos >= n {
+        let anchor = match item.clone() { RxItem.Start => true, RxItem.End => true, _ => false }
+        if anchor {
+            if rx_item_match(item.clone(), 0u32, pos == 0u64, pos == n) {
+                rx_match_here(nodes.clone(), text.clone(), pos, from)
+            } else { .None }
+        } else { .None }
+    } else {
+        let ch = text.get(pos) ?? 0u32
+        if rx_item_match(item.clone(), ch, pos == 0u64, pos == n) {
+            rx_match_here(nodes.clone(), text.clone(), pos + 1u64, from)
+        } else { .None }
+    }
+}
+
+fn rx_match_here(nodes: Vec<RxNode>, text: Vec<u32>, pos: u64, from: u64) -> Option<u64> {
+    if from >= nodes.len() { return .Some(pos) }
+    let node = nodes.get(from) ?? RxNode.Single(RxItem.End)
+    let rest = from + 1u64
+    let n = text.len()
+    match node {
+        RxNode.Single(RxItem.Start) => {
+            let ok = pos == 0u64 || (pos > 0u64 && (text.get(pos - 1u64) ?? 0u32) == 10u32)
+            if ok { rx_match_here(nodes.clone(), text.clone(), pos, rest) } else { .None }
+        }
+        RxNode.Single(RxItem.End) => {
+            let ok = pos == n || (pos < n && (text.get(pos) ?? 0u32) == 10u32)
+            if ok { rx_match_here(nodes.clone(), text.clone(), pos, rest) } else { .None }
+        }
+        RxNode.Single(item) => rx_attempt(nodes.clone(), text.clone(), pos, rest, item.clone()),
+        RxNode.Opt(item) => {
+            match rx_attempt(nodes.clone(), text.clone(), pos, rest, item.clone()) {
+                .Some(e) => .Some(e),
+                .None => rx_match_here(nodes.clone(), text.clone(), pos, rest),
+            }
+        }
+        RxNode.Star(item) => {
+            let furthest = pos
+            let is_start = match item.clone() { RxItem.Start => true, _ => false }
+            while furthest < n
+                && rx_item_match(item.clone(), text.get(furthest) ?? 0u32, furthest == 0u64, furthest == n)
+                && !is_start
+            {
+                furthest = furthest + 1u64
+            }
+            let end = furthest
+            let go = true
+            let res: Option<u64> = .None
+            while go {
+                match rx_match_here(nodes.clone(), text.clone(), end, rest) {
+                    .Some(found) => { res = .Some(found); go = false }
+                    .None => {
+                        if end == pos { go = false } else { end = end - 1u64 }
+                    }
+                }
+            }
+            res
+        }
+        RxNode.Plus(item) => {
+            if pos >= n || !rx_item_match(item.clone(), text.get(pos) ?? 0u32, pos == 0u64, pos == n) {
+                return .None
+            }
+            let furthest = pos + 1u64
+            while furthest < n && rx_item_match(item.clone(), text.get(furthest) ?? 0u32, false, furthest == n) {
+                furthest = furthest + 1u64
+            }
+            let end = furthest
+            let go = true
+            let res: Option<u64> = .None
+            while go {
+                match rx_match_here(nodes.clone(), text.clone(), end, rest) {
+                    .Some(found) => { res = .Some(found); go = false }
+                    .None => {
+                        if end == pos + 1u64 { go = false } else { end = end - 1u64 }
+                    }
+                }
+            }
+            res
+        }
+    }
+}
+
+pub struct RxSpan { s: u64, e: u64 }
+
+fn rx_find_all_spans(pat: str, text: str) -> Vec<RxSpan> fails { Err } {
+    let nodes = rx_compile(pat.clone())?
+    let xt = utf8_decode(text.clone())
+    let chars = xt.cps.clone()
+    let n = chars.len()
+    let results = Vec.new<RxSpan>()
+    let position: u64 = 0u64
+    let alive = true
+    while alive && position <= n {
+        let matched: Option<RxSpan> = .None
+        let start: u64 = position
+        let scan = true
+        while scan && start <= n {
+            match rx_match_here(nodes.clone(), chars.clone(), start, 0u64) {
+                .Some(end) => { matched = .Some(RxSpan { s: start, e: end }); scan = false }
+                .None => { start = start + 1u64 }
+            }
+        }
+        match matched {
+            .Some(sp) => {
+                if sp.e == sp.s {
+                    position = sp.s + 1u64
+                } else {
+                    results.push(RxSpan {
+                        s: xt.offs.get(sp.s) ?? 0u64,
+                        e: xt.offs.get(sp.e) ?? 0u64,
+                    })
+                    position = sp.e
+                }
+            }
+            .None => {
+                let _ = position
+                alive = false
+            }
+        }
+    }
+    results
+}
+
+pub fn rx_is_match(pat: str, text: str) -> bool fails { Err } {
+    rx_find_all_spans(pat, text)?.len() > 0u64
+}
+
+pub fn rx_find(pat: str, text: str) -> str fails { Err } {
+    let spans = rx_find_all_spans(pat.clone(), text.clone())?
+    if spans.len() == 0u64 { return "".clone() }
+    let sp = spans.get(0u64) ?? RxSpan { s: 0u64, e: 0u64 }
+    let b = std.bytes.of_str(text)
+    let out: std.Vec<u8> = []
+    let i = sp.s
+    while i < sp.e && i < b.len() {
+        out.push(b.byte(i))
+        i = i + 1u64
+    }
+    vec_to_str(out)
+}
+
+pub fn rx_find_all(pat: str, text: str) -> Vec<str> fails { Err } {
+    let spans = rx_find_all_spans(pat.clone(), text.clone())?
+    let b = std.bytes.of_str(text)
+    let out = Vec.new<str>()
+    for sp in spans {
+        let buf: std.Vec<u8> = []
+        let i = sp.s
+        while i < sp.e && i < b.len() {
+            buf.push(b.byte(i))
+            i = i + 1u64
+        }
+        out.push(vec_to_str(buf))
+    }
+    out
+}
+
+pub fn rx_replace(pat: str, text: str, rep: str) -> str fails { Err } {
+    let spans = rx_find_all_spans(pat.clone(), text.clone())?
+    let b = std.bytes.of_str(text)
+    let rb = std.bytes.of_str(rep)
+    let out: std.Vec<u8> = []
+    let last: u64 = 0u64
+    for sp in spans {
+        let i = last
+        while i < sp.s && i < b.len() {
+            out.push(b.byte(i))
+            i = i + 1u64
+        }
+        let j: u64 = 0u64
+        while j < rb.len() {
+            out.push(rb.byte(j))
+            j = j + 1u64
+        }
+        last = sp.e
+    }
+    let k = last
+    while k < b.len() {
+        out.push(b.byte(k))
+        k = k + 1u64
+    }
+    vec_to_str(out)
+}

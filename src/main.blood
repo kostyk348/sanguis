@@ -1,0 +1,404 @@
+/// Sanguis v2: CLI (run / eval / repl) — BREV на Blood.
+namespace sanguis
+
+pub const VERSION: str = "sanguis 0.2.0"
+pub const BREV_VERSION: str = "BREV 0.27.0"
+pub const BREV_SEMVER: str = "0.27.0"
+
+fn stderr(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${s}")
+}
+
+fn report(e: Err) needs { std.sys.Stdio } {
+    stderr("${err_name(e.kind)}: ${e.msg} [at ${e.at}]")
+}
+
+pub struct Opts {
+    has_path: bool,
+    path: str,
+    print: bool,
+    has_fuel: bool,
+    fuel: i64,
+    has_depth: bool,
+    max_depth: i64,
+    passthrough: Vec<str>,
+}
+
+fn parse_u64_or(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s.clone()) ?? fallback
+}
+
+fn parse_opts(args: Vec<str>) -> Opts {
+    let o = Opts {
+        has_path: false,
+        path: "".clone(),
+        print: false,
+        has_fuel: false,
+        fuel: 0i64,
+        has_depth: false,
+        max_depth: 0i64,
+        passthrough: Vec.new<str>(),
+    }
+    let i: u64 = 1u64
+    let paid = false
+    while i < args.len() {
+        let a = args.get(i) ?? "".clone()
+        if paid {
+            o.passthrough.push(a.clone())
+        } else if a == "--" {
+            paid = true
+        } else if a == "--print" {
+            o.print = true
+        } else if a == "--fuel" {
+            i = i + 1u64
+            o.fuel = parse_u64_or(args.get(i) ?? "0".clone(), 200000i64)
+            o.has_fuel = true
+        } else if a == "--max-depth" {
+            i = i + 1u64
+            o.max_depth = parse_u64_or(args.get(i) ?? "0".clone(), 400i64)
+            o.has_depth = true
+        } else if a == "--json" || a == "--trace" || a == "--no-vm" {
+            // принято и проигнорировано (совместимость флагов)
+        } else if a == "--max-alloc" || a == "--stack-mb" || a == "--seed" || a == "--color" || a == "--format" {
+            i = i + 1u64
+        } else if a.len() > 0u64 && a.byte(0u64).to_i64() == 45i64 && a.len() > 1u64 && a.byte(1u64).to_i64() == 45i64 {
+            // неизвестный --флаг: игнорируем
+        } else if !o.has_path {
+            o.has_path = true
+            o.path = a.clone()
+        }
+        i = i + 1u64
+    }
+    o
+}
+
+fn read_source(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { e => .None }
+    r
+}
+
+fn empty_env() -> Vec<Map<str, Val>> {
+    Vec.new<Map<str, Val>>()
+}
+
+fn ends_with_dot(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let i = b.len()
+    let res = false
+    let go = true
+    while i > 0u64 && go {
+        i = i - 1u64
+        let c = b.byte(i).to_i64()
+        if c == 32i64 || c == 10i64 || c == 13i64 || c == 9i64 {
+        } else {
+            res = c == 46i64
+            go = false
+        }
+    }
+    res
+}
+
+fn make_run_state(o: Opts) -> State {
+    let st = new_state()
+    if o.has_fuel { st.fuel = o.fuel }
+    if o.has_depth { st.max_depth = o.max_depth }
+    for p in o.passthrough.clone() { st.pargs.push(p.clone()) }
+    st
+}
+
+pub fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let o = parse_opts(args.clone())
+    if !o.has_path {
+        stderr("run: missing <file.brev>")
+        2u8
+    } else {
+        match read_source(o.path.clone()) {
+            .None => {
+                stderr("E-IO: cannot read ${o.path}")
+                1u8
+            }
+            .Some(src) => {
+                let st = make_run_state(o.clone())
+                let caught: Option<Err> = .None
+                let v = try { run_text(mut st, empty_env(), src)? } catch { e => { caught = .Some(e); Val.Nil } }
+                match caught {
+                    .Some(e) => { report(e); 1u8 }
+                    .None => {
+                        if o.print { emit("${show_val(v)}\n") }
+                        0u8
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn cmd_eval(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let joined = "".clone()
+    let i: u64 = 1u64
+    let pass = false
+    while i < args.len() {
+        let a = args.get(i) ?? "".clone()
+        if pass {
+            if joined.len() > 0u64 { joined.push(" ") }
+            joined.push(a.clone())
+        } else if a == "--" {
+            pass = true
+        } else if a == "--fuel" || a == "--max-depth" || a == "--max-alloc" || a == "--stack-mb" || a == "--seed" || a == "--color" || a == "--format" {
+            i = i + 1u64
+        } else if a.len() > 1u64 && a.byte(0u64).to_i64() == 45i64 && a.byte(1u64).to_i64() == 45i64 {
+            // флаг --x игнорируем
+        } else {
+            if joined.len() > 0u64 { joined.push(" ") }
+            joined.push(a.clone())
+        }
+        i = i + 1u64
+    }
+    let src = joined
+    if src.trim().len() == 0u64 {
+        stderr("eval: empty source")
+        2u8
+    } else {
+        let full = if ends_with_dot(src.clone()) { src.clone() } else { "${src}." }
+        let o = parse_opts(args.clone())
+        let st = make_run_state(o.clone())
+        let caught: Option<Err> = .None
+        let v = try { run_text(mut st, empty_env(), full)? } catch { e => { caught = .Some(e); Val.Nil } }
+        match caught {
+            .Some(e) => { report(e); 1u8 }
+            .None => {
+                match v {
+                    .Nil => {}
+                    other => emit("${show_val(other)}
+"),
+                }
+                0u8
+            }
+        }
+    }
+}
+
+fn complete_src(src: str) -> bool {
+    let depth: i64 = 0i64
+    let in_str = false
+    let escape = false
+    let in_comment = false
+    let dots: u64 = 0u64
+    let xt = utf8_decode(src)
+    for c in xt.cps {
+        if in_comment {
+            if c == 10u32 { in_comment = false }
+        } else if in_str {
+            if escape { escape = false }
+            else if c == 92u32 { escape = true }
+            else if c == 34u32 { in_str = false }
+        } else if c == 35u32 {
+            in_comment = true
+        } else if c == 34u32 {
+            in_str = true
+        } else if c == 40u32 {
+            depth = depth + 1i64
+        } else if c == 41u32 {
+            depth = depth - 1i64
+        } else if c == 46u32 && depth <= 0i64 {
+            dots = dots + 1u64
+        }
+    }
+    !in_str && depth <= 0i64 && dots == 1u64
+}
+
+fn repl_needs_blank(src: str) -> bool {
+    let r: Option<Vec<Item>> = try {
+        let ts = lex(src.clone())?
+        let ar = prescan(ts.clone())?
+        .Some(parse(ts, ar)?)
+    } catch { e => .None }
+    match r {
+        .Some(items) => {
+            if items.len() == 0u64 { false }
+            else {
+                let all = true
+                for it in items.clone() {
+                    match it {
+                        Item.Clause(_) => {}
+                        _ => { all = false }
+                    }
+                }
+                all
+            }
+        }
+        .None => false,
+    }
+}
+
+fn can_auto_dot(s: str) -> bool {
+    let xt = utf8_decode(s)
+    let i = xt.cps.len()
+    let res = false
+    let go = true
+    while i > 0u64 && go {
+        i = i - 1u64
+        let c = xt.cps.get(i) ?? 0u32
+        if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 {
+        } else {
+            go = false
+            if (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+                || c == 41u32 || c == 34u32 || c == 95u32 || c == 63u32 || c > 127u32 {
+                res = true
+            }
+        }
+    }
+    res
+}
+
+fn repl_submit(mut st: State, src: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let caught: Option<Err> = .None
+    let v = try { run_text(mut st, empty_env(), src.clone())? } catch { e => { caught = .Some(e); Val.Nil } }
+    match caught {
+        .Some(e) => { report(e) }
+        .None => {
+            match v {
+                .Nil => {}
+                other => emit("${show_val(other)}
+"),
+            }
+        }
+    }
+}
+
+fn repl_next_line(mut raw: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    let res: Option<str> = .None
+    let eof = false
+    let go = true
+    while go {
+        let n = raw.len()
+        let nl: i64 = -1i64
+        let i: u64 = 0u64
+        while i < n && nl < 0i64 {
+            if raw.byte(i).to_i64() == 10i64 { nl = i.to_i64() }
+            i = i + 1u64
+        }
+        if nl >= 0i64 {
+            let line: std.Vec<u8> = []
+            let k: u64 = 0u64
+            while k <= nl.to_u64() {
+                line.push(raw.byte(k))
+                k = k + 1u64
+            }
+            let rest: std.Vec<u8> = []
+            let j = nl.to_u64() + 1u64
+            while j < n {
+                rest.push(raw.byte(j))
+                j = j + 1u64
+            }
+            raw.clear()
+            for x in rest { raw.push_byte(x.clone()) }
+            res = .Some(vec_to_str(line))
+            go = false
+        } else if eof {
+            if n > 0u64 {
+                let line: std.Vec<u8> = []
+                let k: u64 = 0u64
+                while k < n {
+                    line.push(raw.byte(k))
+                    k = k + 1u64
+                }
+                raw.clear()
+                res = .Some(vec_to_str(line))
+            }
+            go = false
+        } else {
+            let got: Option<u64> = try { .Some(std.sys.Stdio.read_in(mut raw)?) } catch { e => .Some(0u64) }
+            match got {
+                .Some(k) => { if k == 0u64 { eof = true } }
+                .None => { eof = true }
+            }
+        }
+    }
+    res
+}
+
+pub const REPL_HELP: str = "  fact(n) = 1 when n <= 1.      clause with a guard
+  fact(n) = n * fact(n - 1).    second clause, same arity
+  caps(:fs :time).              grant capabilities
+  xs|map(_ * 2).                pipe, `_` makes a lambda
+  undef fact.                   drop a name from the image
+  (quit)                        exit"
+
+pub fn cmd_repl() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let st = new_state()
+    emit("brev ${BREV_SEMVER} — live image. Clauses end with `.`; a blank line submits a multi-clause paste.
+")
+    let buf = "".clone()
+    let raw = std.bytes.Bytes.new()
+    let running = true
+    while running {
+        let prompt = if buf.trim().len() == 0u64 { "brev> " } else { "  ...> " }
+        emit(prompt)
+        match repl_next_line(mut raw) {
+            .None => { running = false }
+            .Some(line) => {
+                let lt = line.trim().clone()
+                let blank = lt.len() == 0u64
+                let acted = false
+                if buf.trim().len() == 0u64 {
+                    if lt == "(quit)" || lt == ":q" || lt == "quit" || lt == "exit" {
+                        running = false
+                        acted = true
+                    } else if lt == "(help)" || lt == ":h" || lt == "help" {
+                        emit("${REPL_HELP}
+")
+                        acted = true
+                    } else if blank {
+                        acted = true
+                    }
+                }
+                if running && !acted {
+                    if blank {
+                        if buf.trim().len() > 0u64 {
+                            repl_submit(mut st, buf.clone())
+                            buf = "".clone()
+                        }
+                    } else {
+                        buf.push(line.clone())
+                        let comp = complete_src(buf.clone())
+                        let nb = repl_needs_blank(buf.clone())
+                        if !comp && !nb && can_auto_dot(buf.clone()) {
+                            buf.push(".")
+                        }
+                        let comp2 = complete_src(buf.clone())
+                        let nb2 = repl_needs_blank(buf.clone())
+                        if comp2 && !nb2 {
+                            repl_submit(mut st, buf.clone())
+                            buf = "".clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if buf.trim().len() > 0u64 {
+        repl_submit(mut st, buf.clone())
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            stderr("usage: sanguis run FILE | sanguis eval SOURCE | sanguis repl")
+            2u8
+        } else {
+            let cmd = args.get(0u64) ?? "".clone()
+            if cmd == "run" { cmd_run(args.clone()) }
+            else if cmd == "eval" { cmd_eval(args.clone()) }
+            else if cmd == "repl" { cmd_repl() }
+            else if cmd == "version" || cmd == "--version" { emit("${VERSION} (${BREV_VERSION})\n"); 0u8 }
+            else {
+                stderr("usage: sanguis run FILE | sanguis eval SOURCE | sanguis repl")
+                2u8
+            }
+        }
+    }
+}

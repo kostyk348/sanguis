@@ -1,0 +1,311 @@
+/// Sanguis v2: модель значений, паттерны, пункты программы, состояние.
+namespace sanguis
+
+// ---------------------------------------------------------------- паттерны и значения
+pub enum Pat {
+    Wild,
+    Var(str),
+    Lit(Val),
+    List(Vec<Pat>, Option<Pat>),
+    Map(Vec<str>),
+    Or(Vec<Pat>),
+    Ctor(str, Vec<Pat>),
+}
+
+pub struct Pair { k: Val, v: Val }
+
+pub enum Val {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Flt(f64),
+    Str(str),
+    Sym(str),
+    Key(str),
+    List(Vec<Val>),
+    Map(Vec<Pair>),
+    Fn(Closure),
+    Builtin(i64),
+}
+
+pub struct FnClause { pats: Vec<Pat>, variadic: bool, guard: Option<Val>, body: Val }
+
+pub struct Closure { name: str, clauses: Vec<FnClause>, env: Vec<Map<str, Val>> }
+
+pub struct ClauseItem { name: str, pats: Vec<Pat>, variadic: bool, guard: Option<Val>, body: Val }
+
+pub struct MacroDef { name: str, params: Vec<str>, template: Val }
+pub struct RecordDef { name: str, fields: Vec<str> }
+pub struct CtorDef { name: str, fields: Vec<str> }
+pub struct VariantDef { name: str, ctors: Vec<CtorDef> }
+pub struct ContractDef { name: str, needs: Option<Val>, ens: Option<Val> }
+
+pub enum Item {
+    Clause(ClauseItem),
+    Bind(str, Val),
+    Expr(Val),
+    Contract(ContractDef),
+    Record(RecordDef),
+    Variant(VariantDef),
+    Macro(MacroDef),
+    Export(Vec<str>),
+    Undef(Vec<str>),
+    Nop,
+}
+
+pub struct State {
+    fuel: i64,
+    depth: i64,
+    max_depth: i64,
+    caps: Map<str, bool>,
+    macros: Vec<MacroDef>,
+    records: Vec<RecordDef>,
+    variants: Vec<VariantDef>,
+    contracts: Vec<ContractDef>,
+    globals: Map<str, Val>,
+    loaded: Map<str, bool>,
+    assert_mode: i64,
+    pargs: Vec<str>,
+}
+
+// ---------------------------------------------------------------- операции со словарём (Vec<Pair>)
+fn map_get(pairs: Vec<Pair>, key: Val) -> Option<Val> {
+    let out: Option<Val> = .None
+    for p in pairs {
+        if out.is_none() && val_eq(p.k.clone(), key.clone()) {
+            out = .Some(p.v.clone())
+        }
+    }
+    out
+}
+
+fn map_set(pairs: Vec<Pair>, key: Val, v: Val) -> Vec<Pair> {
+    let out = Vec.new<Pair>()
+    let hit = false
+    for p in pairs {
+        if val_eq(p.k.clone(), key.clone()) {
+            out.push(Pair { k: p.k.clone(), v: v.clone() })
+            hit = true
+        } else {
+            out.push(Pair { k: p.k, v: p.v })
+        }
+    }
+    if !hit {
+        out.push(Pair { k: key.clone(), v: v.clone() })
+    }
+    out
+}
+
+fn map_del(pairs: Vec<Pair>, key: Val) -> Vec<Pair> {
+    let out = Vec.new<Pair>()
+    for p in pairs {
+        if !val_eq(p.k.clone(), key.clone()) {
+            out.push(Pair { k: p.k, v: p.v })
+        }
+    }
+    out
+}
+
+fn map_has(pairs: Vec<Pair>, key: Val) -> bool {
+    let hit = false
+    for p in pairs {
+        if val_eq(p.k.clone(), key.clone()) { hit = true }
+    }
+    hit
+}
+
+// ---------------------------------------------------------------- свойства значений
+fn type_name(v: Val) -> str {
+    match v {
+        .Nil => "nil".clone(),
+        .Bool(_) => "bool".clone(),
+        .Int(_) => "int".clone(),
+        .Flt(_) => "float".clone(),
+        .Str(_) => "str".clone(),
+        .Sym(_) => "sym".clone(),
+        .Key(_) => "key".clone(),
+        .List(_) => "list".clone(),
+        .Map(_) => "map".clone(),
+        .Fn(_) => "fn".clone(),
+        .Builtin(_) => "fn".clone(),
+    }
+}
+
+fn truthy(v: Val) -> bool {
+    match v {
+        .Nil => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+fn as_f64(v: Val) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .Flt(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+fn as_i64(v: Val) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        _ => .None,
+    }
+}
+
+fn val_eq(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x == y,
+        (.Int(x), .Flt(y)) => x.to_f64() == y,
+        (.Flt(x), .Int(y)) => x == y.to_f64(),
+        (.Flt(x), .Flt(y)) => x == y,
+        (.Nil, .Nil) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.Sym(x), .Sym(y)) => x == y,
+        (.Key(x), .Key(y)) => x == y,
+        (.Builtin(x), .Builtin(y)) => x == y,
+        (.List(x), .List(y)) => {
+            let ok = x.len() == y.len()
+            let xv = x.clone()
+            let yv = y.clone()
+            let i: u64 = 0u64
+            while i < xv.len() && ok {
+                let lv = xv.get(i) ?? Val.Nil
+                let rv = yv.get(i) ?? Val.Nil
+                if !val_eq(lv, rv) { ok = false }
+                i = i + 1u64
+            }
+            ok
+        }
+        (.Map(x), .Map(y)) => {
+            let ok = x.len() == y.len()
+            let xv = x.clone()
+            let yv = y.clone()
+            let i: u64 = 0u64
+            while i < xv.len() && ok {
+                let p = xv.get(i) ?? Pair { k: Val.Nil, v: Val.Nil }
+                match map_get(yv.clone(), p.k.clone()) {
+                    .Some(v2) => {
+                        if !val_eq(p.v.clone(), v2) { ok = false }
+                    }
+                    .None => { ok = false }
+                }
+                i = i + 1u64
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- печать значений
+fn show_val(v: Val) -> str {
+    match v {
+        .Nil => "nil".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(n) => "${n}",
+        .Flt(f) => "${f}",
+        .Str(s) => {
+            let bs: std.Vec<u8> = []
+            bs.push(34)
+            let b = std.bytes.of_str(s)
+            let n = b.len()
+            let i: u64 = 0u64
+            while i < n {
+                let c = b.byte(i).to_i64()
+                if c == 34 { bs.push(92); bs.push(34) }
+                else if c == 92 { bs.push(92); bs.push(92) }
+                else if c == 10 { bs.push(92); bs.push(110) }
+                else if c == 9 { bs.push(92); bs.push(116) }
+                else if c == 13 { bs.push(92); bs.push(114) }
+                else { bs.push(b.byte(i)) }
+                i = i + 1u64
+            }
+            bs.push(34)
+            std.text.from_utf8(bs.clone()) ?? "\"\"".clone()
+        }
+        .Sym(s) => s.clone(),
+        .Key(k) => ":${k}",
+        .List(items) => show_list(items.clone()),
+        .Map(pairs) => show_map(pairs.clone()),
+        .Fn(c) => "#<fn ${c.name}>",
+        .Builtin(id) => "#<builtin ${builtin_name_of(id)}>",
+    }
+}
+
+fn show_list(items: Vec<Val>) -> str {
+    if items.len() > 1u64 {
+        let head = items.get(0u64) ?? Val.Nil
+        let is_sym = match head.clone() { .Sym(_) => true, _ => false }
+        if is_sym {
+            if is_call_head(head.clone()) {
+                let hname = sym_name(head.clone())
+                let out = "${hname}(".clone()
+                let i: u64 = 1u64
+                while i < items.len() {
+                    if i > 1u64 { out.push(" ") }
+                    out.push(show_val(items.get(i) ?? Val.Nil))
+                    i = i + 1u64
+                }
+                out.push(")")
+                return out
+            }
+        }
+    }
+    let out = "(".clone()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(show_val(items.get(i) ?? Val.Nil))
+        i = i + 1u64
+    }
+    out.push(")")
+    out
+}
+
+fn sym_name(v: Val) -> str {
+    match v {
+        .Sym(s) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn is_call_head(v: Val) -> bool {
+    match v {
+        .Sym(s) => {
+            let bad = s == "if" || s == "cond" || s == "lambda" || s == "quote" || s == "quasiquote"
+            !bad
+        }
+        _ => false,
+    }
+}
+
+fn show_map(pairs: Vec<Pair>) -> str {
+    let out = "dict(".clone()
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let p = pairs.get(i) ?? Pair { k: Val.Nil, v: Val.Nil }
+        if i > 0u64 { out.push(" ") }
+        out.push(show_val(p.k.clone()))
+        out.push(" ")
+        out.push(show_val(p.v.clone()))
+        i = i + 1u64
+    }
+    out.push(")")
+    out
+}
+
+fn render_val(v: Val) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => show_val(v),
+    }
+}
+
+fn list_of(items: Vec<Val>) -> Val { Val.List(items.clone()) }
+
+fn sym(s: str) -> Val { Val.Sym(s.clone()) }
+
+fn key(s: str) -> Val { Val.Key(s.clone()) }

@@ -1,0 +1,936 @@
+/// Sanguis v2: вычислитель (дерево форм, как в эталоне BREV).
+namespace sanguis
+
+const FUEL_DEFAULT: i64 = 200000
+const MAX_DEPTH_DEFAULT: i64 = 512
+
+pub struct CtorInfo { sum: str, arity: i64 }
+pub struct Bind { name: str, val: Val }
+
+fn new_state() -> State {
+    State {
+        fuel: FUEL_DEFAULT,
+        depth: 0i64,
+        max_depth: MAX_DEPTH_DEFAULT,
+        caps: Map.new<str, bool>(),
+        macros: Vec.new<MacroDef>(),
+        records: Vec.new<RecordDef>(),
+        variants: Vec.new<VariantDef>(),
+        contracts: Vec.new<ContractDef>(),
+        globals: Map.new<str, Val>(),
+        loaded: Map.new<str, bool>(),
+        assert_mode: 0i64,
+        pargs: Vec.new<str>(),
+    }
+}
+
+// ---------------------------------------------------------------- таблицы образа
+fn variant_ctor(st: State, name: str) -> Option<CtorInfo> {
+    let res: Option<CtorInfo> = .None
+    let vs = st.variants.clone()
+    for vd in move vs {
+        let cs = vd.ctors.clone()
+        for c in move cs {
+            if res.is_none() && c.name == name {
+                res = .Some(CtorInfo { sum: vd.name.clone(), arity: c.fields.len().to_i64() })
+            }
+        }
+    }
+    res
+}
+
+fn is_zero_ctor(st: State, name: str) -> bool {
+    match variant_ctor(st, name) {
+        .Some(ci) => ci.arity == 0i64,
+        .None => false,
+    }
+}
+
+fn record_fields(st: State, name: str) -> Option<Vec<str>> {
+    let res: Option<Vec<str>> = .None
+    let rs = st.records.clone()
+    for rd in move rs {
+        if res.is_none() && rd.name == name {
+            res = .Some(rd.fields.clone())
+        }
+    }
+    res
+}
+
+fn find_macro(st: State, name: str) -> Option<MacroDef> {
+    let res: Option<MacroDef> = .None
+    let ms = st.macros.clone()
+    for md in move ms {
+        if res.is_none() && md.name == name {
+            res = .Some(MacroDef { name: md.name.clone(), params: md.params.clone(), template: md.template.clone() })
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------- окружение
+fn lookup_env(st: State, env: Vec<Map<str, Val>>, name: str) -> Option<Val> {
+    let found: Option<Val> = .None
+    let frames = env.clone()
+    let n = frames.len()
+    let i: u64 = n
+    while i > 0u64 && found.is_none() {
+        i = i - 1u64
+        let frame = frames.get(i) ?? Map.new<str, Val>()
+        match frame.lookup(name) {
+            .Some(v) => { found = .Some(v) }
+            .None => {}
+        }
+    }
+    if found.is_none() {
+        match st.globals.lookup(name) {
+            .Some(v) => { found = .Some(v) }
+            .None => {}
+        }
+    }
+    if found.is_none() {
+        let id = builtin_id(name)
+        if id != B_NONE { found = .Some(Val.Builtin(id)) }
+    }
+    if found.is_none() {
+        if is_zero_ctor(st, name) { found = .Some(Val.Sym(name.clone())) }
+    }
+    found
+}
+
+fn eval_sym(st: State, env: Vec<Map<str, Val>>, name: str) -> Val fails { Err } {
+    match lookup_env(st, env, name) {
+        .Some(v) => v,
+        .None => fail Err { kind: K_UNBOUND, at: 0u64, msg: "" },
+    }
+}
+
+// ---------------------------------------------------------------- eval
+fn eval(mut st: State, env: Vec<Map<str, Val>>, form: Val) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if st.fuel > 0i64 {
+        if st.fuel <= 1i64 { fail Err { kind: K_FUEL, at: 0u64, msg: "step budget exhausted" } }
+        st.fuel = st.fuel - 1i64
+    }
+    match form {
+        .Sym(s) => eval_sym(st, env, s)?,
+        .List(items) => eval_list(mut st, env, items.clone())?,
+        other => other.clone(),
+    }
+}
+
+fn rest_vec(items: Vec<Val>) -> Vec<Val> {
+    let out = Vec.new<Val>()
+    let i: u64 = 1u64
+    while i < items.len() {
+        out.push(items.get(i) ?? Val.Nil)
+        i = i + 1u64
+    }
+    out
+}
+
+fn eval_list(mut st: State, env: Vec<Map<str, Val>>, items: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if items.len() == 0u64 { return Val.Nil }
+    let head = items.get(0u64) ?? Val.Nil
+    let is_sym = match head.clone() { .Sym(_) => true, _ => false }
+    if is_sym {
+        let hn = sym_name(head.clone())
+        let args = rest_vec(items.clone())
+        if hn == "quote" { return quote_form(args)? }
+        if hn == "if" { return if_form(mut st, env, args)? }
+        if hn == "cond" { return cond_form(mut st, env, args)? }
+        if hn == "case" { return case_form(mut st, env, args)? }
+        if hn == "quasiquote" { return quasi_form(mut st, env, args)? }
+        if hn == "lambda" { return lambda_form(env, args)? }
+        if hn == "and" { return and_form(mut st, env, args)? }
+        if hn == "or" { return or_form(mut st, env, args)? }
+        if hn == "caps" { return caps_form(mut st, args)? }
+        if hn == "dbg" { return dbg_form(mut st, env, args)? }
+        match find_macro(st, hn) {
+            .Some(md) => {
+                if args.len() != md.params.len() {
+                    fail Err { kind: K_ARITY, at: 0u64, msg: "" }
+                }
+                let exp = expand_macro(md.template.clone(), md.params.clone(), args)?
+                return eval(mut st, env, exp)?
+            }
+            .None => {}
+        }
+        match variant_ctor(st, hn) {
+            .Some(ci) => { return eval_variant_ctor(mut st, env, hn, ci, items.clone())? }
+            .None => {}
+        }
+        match record_fields(st, hn) {
+            .Some(fs) => { return eval_record_ctor(mut st, env, hn, fs, items.clone())? }
+            .None => {}
+        }
+    }
+    let f = eval(mut st, env, head)?
+    let av = Vec.new<Val>()
+    let i: u64 = 1u64
+    while i < items.len() {
+        let a = eval(mut st, env, items.get(i) ?? Val.Nil)?
+        av.push(a)
+        i = i + 1u64
+    }
+    apply(mut st, f, av, env)?
+}
+
+// ---------------------------------------------------------------- спецформы
+fn quote_form(args: Vec<Val>) -> Val fails { Err } {
+    if args.len() != 1u64 { fail Err { kind: K_ARITY, at: 0u64, msg: "" } }
+    args.get(0u64) ?? Val.Nil
+}
+
+fn if_form(mut st: State, env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if args.len() != 2u64 && args.len() != 3u64 { fail Err { kind: K_ARITY, at: 0u64, msg: "" } }
+    let c = eval(mut st, env.clone(), args.get(0u64) ?? Val.Nil)?
+    if truthy(c) {
+        eval(mut st, env, args.get(1u64) ?? Val.Nil)?
+    } else if args.len() == 3u64 {
+        eval(mut st, env, args.get(2u64) ?? Val.Nil)?
+    } else {
+        Val.Nil
+    }
+}
+
+fn cond_form(mut st: State, env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let index: u64 = 0u64
+    let n = args.len()
+    let res: Option<Val> = .None
+    while index + 1u64 < n && res.is_none() {
+        let c = eval(mut st, env.clone(), args.get(index) ?? Val.Nil)?
+        if truthy(c) {
+            res = .Some(eval(mut st, env.clone(), args.get(index + 1u64) ?? Val.Nil)?)
+        }
+        index = index + 2u64
+    }
+    if res.is_none() && index < n {
+        res = .Some(eval(mut st, env, args.get(index) ?? Val.Nil)?)
+    }
+    match res {
+        .Some(v) => v,
+        .None => Val.Nil,
+    }
+}
+
+fn case_form(mut st: State, env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if args.len() == 0u64 { fail Err { kind: K_ARITY, at: 0u64, msg: "" } }
+    let subject = eval(mut st, env.clone(), args.get(0u64) ?? Val.Nil)?
+    let i: u64 = 1u64
+    let res: Option<Val> = .None
+    while i < args.len() && res.is_none() {
+        let branch = args.get(i) ?? Val.Nil
+        match branch {
+            .List(parts) => {
+                let kind = sym_name(parts.get(0u64) ?? Val.Nil)
+                if kind == "else" {
+                    if parts.len() >= 2u64 {
+                        res = .Some(eval(mut st, env.clone(), parts.get(1u64) ?? Val.Nil)?)
+                    }
+                } else if kind == "when" && parts.len() >= 3u64 {
+                    let binds = Vec.new<Bind>()
+                    let ok = match_case_pat(st, parts.get(1u64) ?? Val.Nil, subject.clone(), mut binds)?
+                    if ok {
+                        let child = env.clone()
+                        let frame = Map.new<str, Val>()
+                        for b in move binds { frame.insert(b.name, b.val) }
+                        child.push(frame)
+                        res = .Some(eval(mut st, child, parts.get(2u64) ?? Val.Nil)?)
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    match res {
+        .Some(v) => v,
+        .None => Val.Nil,
+    }
+}
+
+fn quasi_form(mut st: State, env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if args.len() != 1u64 { fail Err { kind: K_ARITY, at: 0u64, msg: "" } }
+    quasi_value(mut st, env, args.get(0u64) ?? Val.Nil)?
+}
+
+fn quasi_value(mut st: State, env: Vec<Map<str, Val>>, form: Val) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let go = match form.clone() { .List(items) => items.len() > 0u64, _ => false }
+    if go {
+        match form {
+            .List(items) => {
+                let head = items.get(0u64) ?? Val.Nil
+                if sym_name(head) == "unquote" {
+                    if items.len() < 2u64 { fail Err { kind: K_READ, at: 0u64, msg: "" } }
+                    return eval(mut st, env, items.get(1u64) ?? Val.Nil)?
+                }
+                let out = Vec.new<Val>()
+                let n = items.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let v = quasi_value(mut st, env.clone(), items.get(i) ?? Val.Nil)?
+                    out.push(v)
+                    i = i + 1u64
+                }
+                Val.List(out)
+            }
+            other => other.clone(),
+        }
+    } else {
+        form.clone()
+    }
+}
+
+fn lambda_form(env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val fails { Err } {
+    if args.len() != 2u64 { fail Err { kind: K_ARITY, at: 0u64, msg: "" } }
+    let pats = Vec.new<Pat>()
+    match args.get(0u64) ?? Val.Nil {
+        .List(items) => {
+            let n = items.len()
+            let i: u64 = 0u64
+            while i < n {
+                let nm = sym_name(items.get(i) ?? Val.Nil)
+                if nm == "" { fail Err { kind: K_READ, at: 0u64, msg: "" } }
+                pats.push(Pat.Var(nm))
+                i = i + 1u64
+            }
+        }
+        _ => fail Err { kind: K_READ, at: 0u64, msg: "" },
+    }
+    let clauses = Vec.new<FnClause>()
+    clauses.push(FnClause {
+        pats: pats.clone(),
+        variadic: false,
+        guard: .None,
+        body: args.get(1u64) ?? Val.Nil,
+    })
+    Val.Fn(Closure { name: "<lambda>".clone(), clauses: clauses, env: env.clone() })
+}
+
+fn and_form(mut st: State, env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let last = Val.Bool(true)
+    let i: u64 = 0u64
+    let stop = false
+    while i < args.len() && !stop {
+        let v = eval(mut st, env.clone(), args.get(i) ?? Val.Nil)?
+        last = v.clone()
+        if !truthy(v) { stop = true }
+        i = i + 1u64
+    }
+    last
+}
+
+fn or_form(mut st: State, env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let ans = Val.Bool(false)
+    let i: u64 = 0u64
+    let stop = false
+    while i < args.len() && !stop {
+        let v = eval(mut st, env.clone(), args.get(i) ?? Val.Nil)?
+        if truthy(v.clone()) {
+            ans = v.clone()
+            stop = true
+        }
+        i = i + 1u64
+    }
+    ans
+}
+
+fn is_known_cap(k: str) -> bool {
+    k == "fs" || k == "proc" || k == "time" || k == "rand" || k == "env" || k == "net"
+}
+
+fn caps_form(mut st: State, args: Vec<Val>) -> Val fails { Err } {
+    for a in args {
+        match a {
+            .Key(k) => {
+                if is_known_cap(k.clone()) {
+                    st.caps.insert(k.clone(), true)
+                } else {
+                    fail Err { kind: K_CAP, at: 0u64, msg: "" }
+                }
+            }
+            _ => fail Err { kind: K_TYPE, at: 0u64, msg: "" },
+        }
+    }
+    Val.Nil
+}
+
+fn cap_code(cap: i64) -> str {
+    if cap == CAP_FS { "fs".clone() }
+    else if cap == CAP_PROC { "proc".clone() }
+    else if cap == CAP_TIME { "time".clone() }
+    else if cap == CAP_RAND { "rand".clone() }
+    else if cap == CAP_ENV { "env".clone() }
+    else if cap == CAP_NET { "net".clone() }
+    else { "".clone() }
+}
+
+fn cap_enabled(st: State, cap: i64) -> bool {
+    if cap == CAP_PURE { true }
+    else {
+        match st.caps.lookup(cap_code(cap)) {
+            .Some(b) => b,
+            .None => false,
+        }
+    }
+}
+
+fn dbg_form(mut st: State, env: Vec<Map<str, Val>>, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if args.len() != 1u64 { fail Err { kind: K_ARITY, at: 0u64, msg: "" } }
+    let f = args.get(0u64) ?? Val.Nil
+    let v = eval(mut st, env, f.clone())?
+    std.sys.Stdio.eprintln("[dbg] ${show_val(f)} => ${show_val(v.clone())}")
+    v
+}
+
+// ---------------------------------------------------------------- паттерны case
+fn match_case_pat(st: State, pat: Val, val: Val, mut binds: Vec<Bind>) -> bool fails { Err } {
+    match pat {
+        .Sym(name) => {
+            if name == "_" { true }
+            else {
+                match variant_ctor(st, name.clone()) {
+                    .Some(ci) => {
+                        if ci.arity == 0i64 {
+                            match val.clone() {
+                                .Sym(s) => s == name,
+                                .List(items) => items.len() == 1u64 && sym_name(items.get(0u64) ?? Val.Nil) == name,
+                                _ => false,
+                            }
+                        } else { false }
+                    }
+                    .None => {
+                        let found: Option<Val> = .None
+                        for b in binds.clone() {
+                            if found.is_none() && b.name == name { found = .Some(b.val.clone()) }
+                        }
+                        match found {
+                            .Some(prev) => val_eq(prev, val),
+                            .None => {
+                                binds.push(Bind { name: name.clone(), val: val.clone() })
+                                true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .List(items) => {
+            let n = items.len()
+            if n == 0u64 { return val_eq(pat.clone(), val) }
+            let ctor = sym_name(items.get(0u64) ?? Val.Nil)
+            match variant_ctor(st, ctor.clone()) {
+                .Some(ci) => {
+                    let argn = ci.arity
+                    if (n - 1u64).to_i64() != argn { fail Err { kind: K_ARITY, at: 0u64, msg: "" } }
+                    match val.clone() {
+                        .List(vals) => {
+                            if vals.len() != n { return false }
+                            if sym_name(vals.get(0u64) ?? Val.Nil) != ctor { return false }
+                            let ok = true
+                            let i: u64 = 1u64
+                            while i < n && ok {
+                                if !match_case_pat(st, items.get(i) ?? Val.Nil, vals.get(i) ?? Val.Nil, mut binds)? {
+                                    ok = false
+                                }
+                                i = i + 1u64
+                            }
+                            ok
+                        }
+                        .Sym(s) => {
+                            if argn == 0i64 { s == ctor } else { false }
+                        }
+                        _ => false,
+                    }
+                }
+                .None => val_eq(pat.clone(), val),
+            }
+        }
+        other => val_eq(other.clone(), val),
+    }
+}
+
+// ---------------------------------------------------------------- конструкторы
+fn eval_variant_ctor(mut st: State, env: Vec<Map<str, Val>>, name: str, ci: CtorInfo, items: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if ci.arity == 0i64 && items.len() == 1u64 {
+        return Val.Sym(name.clone())
+    }
+    if (items.len() - 1u64).to_i64() != ci.arity {
+        fail Err { kind: K_ARITY, at: 0u64, msg: "" }
+    }
+    let out = Vec.new<Val>()
+    out.push(Val.Sym(name.clone()))
+    let i: u64 = 1u64
+    while i < items.len() {
+        let v = eval(mut st, env.clone(), items.get(i) ?? Val.Nil)?
+        out.push(v)
+        i = i + 1u64
+    }
+    Val.List(out)
+}
+
+fn eval_record_ctor(mut st: State, env: Vec<Map<str, Val>>, name: str, fields: Vec<str>, items: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if (items.len() - 1u64) != fields.len() {
+        fail Err { kind: K_ARITY, at: 0u64, msg: "" }
+    }
+    let pairs = Vec.new<Pair>()
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let f = fields.get(i) ?? "".clone()
+        let v = eval(mut st, env.clone(), items.get(i + 1u64) ?? Val.Nil)?
+        pairs.push(Pair { k: Val.Key(f), v: v })
+        i = i + 1u64
+    }
+    Val.Map(pairs)
+}
+
+// ---------------------------------------------------------------- макросы
+fn expand_macro(tmpl: Val, params: Vec<str>, args: Vec<Val>) -> Val fails { Err } {
+    match tmpl {
+        .List(items) => {
+            if items.len() > 0u64 && sym_name(items.get(0u64) ?? Val.Nil) == "unquote" {
+                if items.len() < 2u64 { fail Err { kind: K_READ, at: 0u64, msg: "" } }
+                let target = match items.get(1u64) ?? Val.Nil {
+                    .Sym(n) => n,
+                    _ => fail Err { kind: K_READ, at: 0u64, msg: "" },
+                }
+                let idx = str_index(params.clone(), target.clone())
+                if idx < 0i64 { fail Err { kind: K_UNBOUND, at: 0u64, msg: "" } }
+                return args.get(idx.to_u64()) ?? Val.Nil
+            }
+            let out = Vec.new<Val>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                let v = expand_macro(items.get(i) ?? Val.Nil, params.clone(), args.clone())?
+                out.push(v)
+                i = i + 1u64
+            }
+            Val.List(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn str_index(xs: Vec<str>, name: str) -> i64 {
+    let res: i64 = -1i64
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if res < 0i64 && (xs.get(i) ?? "") == name { res = i.to_i64() }
+        i = i + 1u64
+    }
+    res
+}
+
+// ---------------------------------------------------------------- применение
+fn apply(mut st: State, f: Val, args: Vec<Val>, env: Vec<Map<str, Val>>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    match f {
+        .Fn(c) => call_closure(mut st, c.clone(), args)?,
+        .Builtin(id) => call_builtin(mut st, id, args, env)?,
+        _ => fail Err { kind: K_TYPE, at: 0u64, msg: "" },
+    }
+}
+
+fn call_closure(mut st: State, c: Closure, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    if st.depth >= st.max_depth { fail Err { kind: K_DEPTH, at: 0u64, msg: "" } }
+    st.depth = st.depth + 1i64
+    let out: Option<Val> = .None
+    let err: Option<Err> = .None
+    let r = try {
+        closure_pick(mut st, c, args)?
+    } catch { e => { err = .Some(e); Val.Nil } }
+    if err.is_none() { out = .Some(r) }
+    st.depth = st.depth - 1i64
+    match out {
+        .Some(v) => v,
+        .None => match err {
+            .Some(e) => fail Err { kind: e.kind, at: e.at, msg: e.msg.clone() },
+            .None => fail Err { kind: K_RUNTIME, at: 0u64, msg: "" },
+        },
+    }
+}
+
+fn pats_all_vars(pats: Vec<Pat>) -> bool {
+    let ok = true
+    let seen = Vec.new<str>()
+    for p in pats {
+        match p {
+            Pat.Var(nm) => {
+                if str_index(seen.clone(), nm.clone()) >= 0i64 { ok = false }
+                seen.push(nm.clone())
+            }
+            _ => { ok = false }
+        }
+    }
+    ok
+}
+
+fn pat_var_name(p: Pat) -> str {
+    match p {
+        Pat.Var(nm) => nm.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn closure_pick(mut st: State, c: Closure, args: Vec<Val>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let clauses = c.clauses.clone()
+    let n = clauses.len()
+    let i: u64 = 0u64
+    let res: Option<Val> = .None
+    while i < n && res.is_none() {
+        let clause = clauses.get(i) ?? FnClause { pats: Vec.new<Pat>(), variadic: false, guard: .None, body: Val.Nil }
+        let np = args.len().to_i64()
+        let npat = clause.pats.len().to_i64()
+        let fits = if clause.variadic { np + 1i64 >= npat } else { np == npat }
+        if fits {
+            let frame = Map.new<str, Val>()
+            if bind_clause(mut frame, clause.pats.clone(), clause.variadic, args.clone()) {
+                // эталонная особенность: variadic-клауза с одними простыми именами
+                // исполняется байткодом с позиционными параметрами (args[i]), а не rest
+                if clause.variadic && clause.pats.len() > 0u64 && pats_all_vars(clause.pats.clone()) {
+                    let k = clause.pats.len()
+                    let j: u64 = 0u64
+                    while j < k {
+                        let pn = pat_var_name(clause.pats.get(j) ?? Pat.Wild)
+                        frame.insert(pn, args.get(j) ?? Val.List(Vec.new<Val>()))
+                        j = j + 1u64
+                    }
+                }
+                let newenv = c.env.clone()
+                newenv.push(frame)
+                let ok_guard = match clause.guard {
+                    .Some(g) => {
+                        let gv = eval(mut st, newenv.clone(), g.clone())?
+                        truthy(gv)
+                    }
+                    .None => true,
+                }
+                if ok_guard {
+                    let v = eval(mut st, newenv, clause.body.clone())?
+                    res = .Some(v)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    match res {
+        .Some(v) => v,
+        .None => {
+            let m = "no clause of `${c.name}` matched ${args.len()} argument(s)"
+            fail Err { kind: K_ARITY, at: 0u64, msg: m }
+        }
+    }
+}
+
+fn bind_clause(mut frame: Map<str, Val>, pats: Vec<Pat>, variadic: bool, args: Vec<Val>) -> bool {
+    let k = pats.len()
+    if variadic {
+        if k == 0u64 {
+            frame.insert("args", Val.List(args.clone()))
+            true
+        } else {
+            let fixed = k - 1u64
+            if args.len() < fixed { return false }
+            let ok = true
+            let i: u64 = 0u64
+            while i < fixed && ok {
+                if !bind_pat(mut frame, pats.get(i) ?? Pat.Wild, args.get(i) ?? Val.Nil) { ok = false }
+                i = i + 1u64
+            }
+            if ok {
+                let rest = Vec.new<Val>()
+                let j = fixed
+                while j < args.len() { rest.push(args.get(j) ?? Val.Nil); j = j + 1u64 }
+                if !bind_pat(mut frame, pats.get(fixed) ?? Pat.Wild, Val.List(rest)) { ok = false }
+            }
+            ok
+        }
+    } else {
+        if args.len() != k { return false }
+        let ok = true
+        let i: u64 = 0u64
+        while i < k && ok {
+            if !bind_pat(mut frame, pats.get(i) ?? Pat.Wild, args.get(i) ?? Val.Nil) { ok = false }
+            i = i + 1u64
+        }
+        ok
+    }
+}
+
+fn bind_pat(mut frame: Map<str, Val>, pat: Pat, val: Val) -> bool {
+    match pat {
+        Pat.Wild => true,
+        Pat.Var(name) => {
+            match frame.lookup(name) {
+                .Some(prev) => val_eq(prev, val.clone()),
+                .None => {
+                    frame.insert(name.clone(), val.clone())
+                    true
+                }
+            }
+        }
+        Pat.Lit(lit) => val_eq(lit.clone(), val.clone()),
+        Pat.List(elems, tail) => {
+            match val.clone() {
+                .List(items) => {
+                    let has_tail = match tail { .Some(_) => true, .None => false }
+                    let need = elems.len()
+                    let len_ok = if has_tail { items.len() >= need } else { items.len() == need }
+                    if !len_ok { false }
+                    else {
+                        let good = true
+                        let i: u64 = 0u64
+                        while i < need && good {
+                            if !bind_pat(mut frame, elems.get(i) ?? Pat.Wild, items.get(i) ?? Val.Nil) { good = false }
+                            i = i + 1u64
+                        }
+                        if good {
+                            match tail {
+                                .Some(tp) => {
+                                    let rest = Vec.new<Val>()
+                                    let j = need
+                                    while j < items.len() { rest.push(items.get(j) ?? Val.Nil); j = j + 1u64 }
+                                    good = bind_pat(mut frame, tp.clone(), Val.List(rest))
+                                }
+                                .None => {}
+                            }
+                        }
+                        good
+                    }
+                }
+                _ => false,
+            }
+        }
+        Pat.Map(fields) => {
+            match val.clone() {
+                .Map(pairs) => {
+                    let ok = true
+                    for f in fields {
+                        match map_get(pairs.clone(), Val.Key(f.clone())) {
+                            .Some(v) => {
+                                if !bind_pat(mut frame, Pat.Var(f.clone()), v) { ok = false }
+                            }
+                            .None => { ok = false }
+                        }
+                    }
+                    ok
+                }
+                _ => false,
+            }
+        }
+        Pat.Or(branches) => {
+            let bs = branches.clone()
+            let n = bs.len()
+            let i: u64 = 0u64
+            let hit = false
+            while i < n && !hit {
+                if bind_pat(mut frame, bs.get(i) ?? Pat.Wild, val.clone()) { hit = true }
+                i = i + 1u64
+            }
+            hit
+        }
+        Pat.Ctor(name, args) => {
+            if args.len() == 0u64 {
+                match val.clone() {
+                    .Sym(s) => s == name,
+                    .List(items) => items.len() == 1u64 && sym_name(items.get(0u64) ?? Val.Nil) == name,
+                    _ => false,
+                }
+            } else {
+                match val.clone() {
+                    .List(items) => {
+                        if items.len() != args.len() + 1u64 { return false }
+                        if sym_name(items.get(0u64) ?? Val.Nil) != name { return false }
+                        let ok = true
+                        let i: u64 = 0u64
+                        while i < args.len() && ok {
+                            if !bind_pat(mut frame, args.get(i) ?? Pat.Wild, items.get(i + 1u64) ?? Val.Nil) { ok = false }
+                            i = i + 1u64
+                        }
+                        ok
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- загрузка программы
+fn normalize_pat(st: State, pat: Pat) -> Pat {
+    match pat.clone() {
+        Pat.Var(name) => {
+            if is_zero_ctor(st, name.clone()) { Pat.Ctor(name.clone(), Vec.new<Pat>()) }
+            else { Pat.Var(name) }
+        }
+        Pat.List(items, tail) => {
+            let out = Vec.new<Pat>()
+            for it in items { out.push(normalize_pat(st, it.clone())) }
+            let t2: Option<Pat> = match tail {
+                .Some(t) => .Some(normalize_pat(st, t.clone())),
+                .None => .None,
+            }
+            Pat.List(out, t2)
+        }
+        Pat.Or(bs) => {
+            let out = Vec.new<Pat>()
+            for b in bs { out.push(normalize_pat(st, b.clone())) }
+            Pat.Or(out)
+        }
+        Pat.Ctor(name, args) => {
+            let out = Vec.new<Pat>()
+            for a in args { out.push(normalize_pat(st, a.clone())) }
+            Pat.Ctor(name, out)
+        }
+        other => other,
+    }
+}
+
+fn undef_name(mut st: State, name: str) -> () {
+    st.globals.remove(name)
+    let ms = Vec.new<MacroDef>()
+    for m in st.macros.clone() {
+        if m.name != name { ms.push(m.clone()) }
+    }
+    st.macros = ms
+    let rs = Vec.new<RecordDef>()
+    for r in st.records.clone() {
+        if r.name != name { rs.push(r.clone()) }
+    }
+    st.records = rs
+    let cs = Vec.new<ContractDef>()
+    for c in st.contracts.clone() {
+        if c.name != name { cs.push(c.clone()) }
+    }
+    st.contracts = cs
+    let vs = Vec.new<VariantDef>()
+    for v in st.variants.clone() {
+        if v.name != name {
+            let cs2 = Vec.new<CtorDef>()
+            for c in v.ctors.clone() {
+                if c.name != name { cs2.push(c.clone()) }
+            }
+            vs.push(VariantDef { name: v.name.clone(), ctors: cs2 })
+        }
+    }
+    st.variants = vs
+}
+
+fn run_items(mut st: State, env: Vec<Map<str, Val>>, items: Vec<Item>) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    // 1. варианты — до всего остального
+    for it in items.clone() {
+        match it {
+            .Variant(vd) => {
+                let vs = Vec.new<VariantDef>()
+                for x in st.variants.clone() {
+                    if x.name != vd.name { vs.push(x.clone()) }
+                }
+                vs.push(VariantDef { name: vd.name.clone(), ctors: vd.ctors.clone() })
+                st.variants = vs
+            }
+            _ => {}
+        }
+    }
+    // 2. клаузы по именам (с нормализацией паттернов)
+    let names = Vec.new<str>()
+    let groups = Vec.new<Vec<FnClause>>()
+    for it in items.clone() {
+        match it {
+            .Clause(cl) => {
+                let pats = Vec.new<Pat>()
+                for p in cl.pats.clone() { pats.push(normalize_pat(st, p.clone())) }
+                let fc = FnClause {
+                    pats: pats.clone(),
+                    variadic: cl.variadic,
+                    guard: cl.guard.clone(),
+                    body: cl.body.clone(),
+                }
+                let idx = str_index(names.clone(), cl.name.clone())
+                if idx >= 0i64 {
+                    let k = idx.to_u64()
+                    let g = groups.get(k) ?? Vec.new<FnClause>()
+                    g.push(fc)
+                    let _rp: bool = try { groups.replace(k, g)?; true } catch { e => false }
+                    let _ = _rp
+                } else {
+                    names.push(cl.name.clone())
+                    let g2 = Vec.new<FnClause>()
+                    g2.push(fc)
+                    groups.push(g2)
+                }
+            }
+            _ => {}
+        }
+    }
+    // 3. контракты
+    for it in items.clone() {
+        match it {
+            .Contract(cd) => {
+                let cs = Vec.new<ContractDef>()
+                for x in st.contracts.clone() {
+                    if x.name != cd.name { cs.push(x.clone()) }
+                }
+                cs.push(ContractDef { name: cd.name.clone(), needs: cd.needs.clone(), ens: cd.ens.clone() })
+                st.contracts = cs
+            }
+            _ => {}
+        }
+    }
+    // 4. определить функции в глобальном образе
+    let gi: u64 = 0u64
+    while gi < names.len() {
+        let nm = names.get(gi) ?? "".clone()
+        let cl = groups.get(gi) ?? Vec.new<FnClause>()
+        let clv = Vec.new<FnClause>()
+        for c in move cl { clv.push(c.clone()) }
+        st.globals.insert(nm.clone(), Val.Fn(Closure { name: nm.clone(), clauses: clv, env: env.clone() }))
+        gi = gi + 1u64
+    }
+    // 5. исполнить пункты по порядку
+    let last = Val.Nil
+    for it in items.clone() {
+        match it {
+            Item.Bind(name, body) => {
+                let v = eval(mut st, env.clone(), body.clone())?
+                st.globals.insert(name.clone(), v.clone())
+                last = v
+            }
+            Item.Expr(e) => {
+                let v = eval(mut st, env.clone(), e.clone())?
+                last = v
+            }
+            Item.Macro(md) => {
+                let ms = Vec.new<MacroDef>()
+                for x in st.macros.clone() {
+                    if x.name != md.name { ms.push(x.clone()) }
+                }
+                ms.push(MacroDef { name: md.name.clone(), params: md.params.clone(), template: md.template.clone() })
+                st.macros = ms
+            }
+            Item.Record(rd) => {
+                let rs = Vec.new<RecordDef>()
+                for x in st.records.clone() {
+                    if x.name != rd.name { rs.push(x.clone()) }
+                }
+                rs.push(RecordDef { name: rd.name.clone(), fields: rd.fields.clone() })
+                st.records = rs
+            }
+            Item.Undef(names_list) => {
+                for n in names_list.clone() { undef_name(mut st, n.clone()) }
+                last = Val.Nil
+            }
+            Item.Clause(_) => {}
+            Item.Contract(_) => {}
+            Item.Variant(_) => {}
+            Item.Export(_) => {}
+            Item.Nop => {}
+        }
+    }
+    last
+}
+
+fn run_text(mut st: State, env: Vec<Map<str, Val>>, src: str) -> Val needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Err } {
+    let toks = lex(src)?
+    let ar = prescan(toks.clone())?
+    let items = parse(toks.clone(), ar)?
+    run_items(mut st, env, items)?
+}
