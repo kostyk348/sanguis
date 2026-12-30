@@ -1,0 +1,10 @@
+# пайпы: значение последним аргументом, `_` -> лямбда, голая стадия
+sq(x) = x * x.
+even?(x) = x % 2 = 0.
+println(range(0 6)|map(sq)|reduce(add 0)).
+println(range(0 10)|filter(even?)|map(_ * 2)|reduce(add 0)).
+println(range(0 5)|map(_ * 10)).
+println(5|sq).
+xs = range(1 5).
+println(xs|len, xs|rev).
+println(range(0 10)|filter(_ > 6)|reduce(add 0)).

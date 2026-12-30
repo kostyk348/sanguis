@@ -1,0 +1,6 @@
+# списки и встроенные
+xs = list(3 1 4 1 5).
+println(xs, len(xs), rev(xs), cons(0 xs), nth(xs 2), nth(xs 0)).
+println(range(2 5), range(0 0)).
+println(list(), len(list())).
+println(9 = 9, "a" = "a", "a" = "b").

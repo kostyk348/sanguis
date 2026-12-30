@@ -1,0 +1,6 @@
+# привязки, комбинации вызовов
+a = 5.
+b = a + 2.
+double(x) = x * 2.
+println(a, b, double(b), double(double(b))).
+println(a + b * 2, (a + b) * 2).

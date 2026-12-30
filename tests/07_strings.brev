@@ -1,0 +1,9 @@
+# строки: кавычки, экранирование, конкатенация, длина, print/prn
+s = "hello".
+println(s, len(s)).
+println("a" + "b", "x" + "y" + "z").
+println(s + " " + "world").
+println("tab\there").
+prn(s, 42, true, nil).
+print("no newline").
+println("!").

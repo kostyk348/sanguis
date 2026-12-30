@@ -1,0 +1,11 @@
+# cond / if / логика
+sign(n) = cond n > 0 then 1 n < 0 then -1 else 0.
+println(sign(5), sign(-5), sign(0)).
+
+label(n) = cond n > 10 then "big".
+println(label(11), label(3)).
+
+println(if 1 < 2 then "yes" else "no").
+println(if 1 > 2 then "yes" else "no").
+println(true and false, true or false, not true, not false).
+println(1 < 2 and 3 < 4, 1 > 2 or 3 < 4).

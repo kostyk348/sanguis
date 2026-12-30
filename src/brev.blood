@@ -1,0 +1,1523 @@
+/// brev-on-blood: BREV (M0 subset) реализован на Blood 0.0.23.
+/// Лексер -> прескан арностей -> парсер клауз -> eval (fuel/depth) -> builtins -> CLI.
+namespace brev
+
+// ---------------------------------------------------------------- ошибки
+@derive(Copy, Show)
+pub struct Err { kind: i64, at: u64 }
+
+const K_LEX: i64 = 1
+const K_READ: i64 = 2
+const K_ARITY: i64 = 3
+const K_UNBOUND: i64 = 4
+const K_TYPE: i64 = 5
+const K_RUNTIME: i64 = 6
+const K_FUEL: i64 = 7
+const K_DEPTH: i64 = 8
+const K_IO: i64 = 9
+
+fn err_name(kind: i64) -> str {
+    if kind == K_LEX { "E-LEX" }
+    else if kind == K_READ { "E-READ" }
+    else if kind == K_ARITY { "E-ARITY" }
+    else if kind == K_UNBOUND { "E-UNBOUND" }
+    else if kind == K_TYPE { "E-TYPE" }
+    else if kind == K_RUNTIME { "E-RUNTIME" }
+    else if kind == K_FUEL { "E-FUEL" }
+    else if kind == K_DEPTH { "E-DEPTH" }
+    else if kind == K_IO { "E-IO" }
+    else { "E-OTHER" }
+}
+
+// ---------------------------------------------------------------- токены
+const T_NUM: i64 = 10
+const T_STR: i64 = 11
+const T_NAME: i64 = 12
+const T_EOF: i64 = 99
+
+const T_LPAREN: i64 = 20
+const T_RPAREN: i64 = 21
+const T_COMMA: i64 = 22
+const T_DOT: i64 = 23
+const T_PIPE: i64 = 24
+const T_PLUS: i64 = 25
+const T_MINUS: i64 = 26
+const T_STAR: i64 = 27
+const T_SLASH: i64 = 28
+const T_PERCENT: i64 = 29
+const T_EQ: i64 = 30
+const T_LT: i64 = 31
+const T_LE: i64 = 32
+const T_GT: i64 = 33
+const T_GE: i64 = 34
+const T_AND: i64 = 35
+const T_OR: i64 = 36
+const T_NOT: i64 = 37
+const T_WHEN: i64 = 38
+const T_THEN: i64 = 39
+const T_ELSE: i64 = 40
+const T_IF: i64 = 41
+const T_COND: i64 = 42
+const T_TRUE: i64 = 43
+const T_FALSE: i64 = 44
+const T_NIL: i64 = 45
+const T_UNDERSCORE: i64 = 46
+const T_COLON: i64 = 47
+
+pub enum Tok {
+    Num(i64),
+    Str(str),
+    Name(str),
+    Sym(i64),
+    Eof,
+}
+
+pub fn tag(t: Tok) -> i64 {
+    match t {
+        .Num(_) => T_NUM,
+        .Str(_) => T_STR,
+        .Name(_) => T_NAME,
+        .Sym(k) => k,
+        .Eof => T_EOF,
+    }
+}
+
+fn is_digit(c: i64) -> bool { c >= 48 && c <= 57 }
+fn is_alpha(c: i64) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+fn is_name_start(c: i64) -> bool { is_alpha(c) }
+fn is_name_char(c: i64) -> bool { is_alpha(c) || is_digit(c) || c == 95 || c == 63 }
+
+fn single_tag(c: i64) -> i64 {
+    if c == 40 { T_LPAREN }
+    else if c == 41 { T_RPAREN }
+    else if c == 44 { T_COMMA }
+    else if c == 46 { T_DOT }
+    else if c == 124 { T_PIPE }
+    else if c == 43 { T_PLUS }
+    else if c == 45 { T_MINUS }
+    else if c == 42 { T_STAR }
+    else if c == 47 { T_SLASH }
+    else if c == 37 { T_PERCENT }
+    else if c == 61 { T_EQ }
+    else if c == 60 { T_LT }
+    else if c == 62 { T_GT }
+    else if c == 58 { T_COLON }
+    else { 0 }
+}
+
+fn word_tok(s: str) -> Tok {
+    if s == "and" { Tok.Sym(T_AND) }
+    else if s == "or" { Tok.Sym(T_OR) }
+    else if s == "not" { Tok.Sym(T_NOT) }
+    else if s == "when" { Tok.Sym(T_WHEN) }
+    else if s == "then" { Tok.Sym(T_THEN) }
+    else if s == "else" { Tok.Sym(T_ELSE) }
+    else if s == "if" { Tok.Sym(T_IF) }
+    else if s == "cond" { Tok.Sym(T_COND) }
+    else if s == "true" { Tok.Sym(T_TRUE) }
+    else if s == "false" { Tok.Sym(T_FALSE) }
+    else if s == "nil" { Tok.Sym(T_NIL) }
+    else { Tok.Name(s.clone()) }
+}
+
+fn bytes_to_str(bs: std.bytes.Bytes) -> str {
+    try { bs.to_str()? } catch { std.Malformed { .. } => "".clone() }
+}
+
+fn lex(src: str) -> Vec<Tok> fails { Err } {
+    let b = std.bytes.of_str(src)
+    let n = b.len()
+    let out = Vec.new<Tok>()
+    let i: u64 = 0u64
+    while i < n {
+        let c = b.byte(i).to_i64()
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i = i + 1u64
+            continue
+        }
+        if c == 35 {
+            while i < n && b.byte(i).to_i64() != 10 { i = i + 1u64 }
+            continue
+        }
+        if is_digit(c) {
+            let v: i64 = 0
+            while i < n && is_digit(b.byte(i).to_i64()) {
+                v = v * 10 + (b.byte(i).to_i64() - 48)
+                i = i + 1u64
+            }
+            out.push(Tok.Num(v))
+            continue
+        }
+        if is_name_start(c) || (c == 95 && i + 1u64 < n && is_name_char(b.byte(i + 1u64).to_i64())) {
+            let bs = std.bytes.Bytes.new()
+            while i < n && is_name_char(b.byte(i).to_i64()) {
+                bs.push_byte(b.byte(i))
+                i = i + 1u64
+            }
+            let s = bytes_to_str(bs)
+            out.push(word_tok(s))
+            continue
+        }
+        if c == 34 {
+            i = i + 1u64
+            let bs = std.bytes.Bytes.new()
+            let closed = false
+            while i < n && !closed {
+                let d = b.byte(i).to_i64()
+                if d == 34 {
+                    i = i + 1u64
+                    closed = true
+                } else if d == 92 {
+                    i = i + 1u64
+                    if i < n {
+                        let e = b.byte(i).to_i64()
+                        if e == 110 { bs.push_byte(10u8) }
+                        else if e == 116 { bs.push_byte(9u8) }
+                        else if e == 114 { bs.push_byte(13u8) }
+                        else if e == 34 { bs.push_byte(34u8) }
+                        else if e == 92 { bs.push_byte(92u8) }
+                        else { bs.push_byte(b.byte(i)) }
+                        i = i + 1u64
+                    }
+                } else {
+                    bs.push_byte(b.byte(i))
+                    i = i + 1u64
+                }
+            }
+            if !closed { fail Err { kind: K_LEX, at: i } }
+            let s = bytes_to_str(bs)
+            out.push(Tok.Str(s))
+            continue
+        }
+        if c == 60 && i + 1u64 < n && b.byte(i + 1u64).to_i64() == 61 {
+            out.push(Tok.Sym(T_LE))
+            i = i + 2u64
+            continue
+        }
+        if c == 62 && i + 1u64 < n && b.byte(i + 1u64).to_i64() == 61 {
+            out.push(Tok.Sym(T_GE))
+            i = i + 2u64
+            continue
+        }
+        if c == 95 {
+            out.push(Tok.Sym(T_UNDERSCORE))
+            i = i + 1u64
+            continue
+        }
+        let k = single_tag(c)
+        if k == 0 { fail Err { kind: K_LEX, at: i } }
+        out.push(Tok.Sym(k))
+        i = i + 1u64
+    }
+    out.push(Tok.Eof)
+    out
+}
+
+// ---------------------------------------------------------------- арности (прескан)
+pub struct Arities { arity: Map<str, i64>, variadic: Set<str> }
+
+const B_NONE: i64 = 0
+const B_ADD: i64 = 1
+const B_SUB: i64 = 2
+const B_MUL: i64 = 3
+const B_DIV: i64 = 4
+const B_MOD: i64 = 5
+const B_EQ: i64 = 6
+const B_LT: i64 = 7
+const B_LE: i64 = 8
+const B_GT: i64 = 9
+const B_GE: i64 = 10
+const B_NOT: i64 = 11
+const B_NEG: i64 = 12
+const B_LEN: i64 = 13
+const B_RANGE: i64 = 14
+const B_FILTER: i64 = 15
+const B_MAP: i64 = 16
+const B_REDUCE: i64 = 17
+const B_PRINTLN: i64 = 18
+const B_PRN: i64 = 19
+const B_PRINT: i64 = 20
+const B_CONS: i64 = 21
+const B_LIST: i64 = 22
+const B_REV: i64 = 23
+const B_STR: i64 = 24
+const B_NTH: i64 = 25
+
+fn builtin_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("add".clone())
+    v.push("sub".clone())
+    v.push("mul".clone())
+    v.push("div".clone())
+    v.push("mod".clone())
+    v.push("eq".clone())
+    v.push("lt".clone())
+    v.push("le".clone())
+    v.push("gt".clone())
+    v.push("ge".clone())
+    v.push("not".clone())
+    v.push("len".clone())
+    v.push("range".clone())
+    v.push("filter".clone())
+    v.push("map".clone())
+    v.push("reduce".clone())
+    v.push("println".clone())
+    v.push("prn".clone())
+    v.push("print".clone())
+    v.push("cons".clone())
+    v.push("list".clone())
+    v.push("rev".clone())
+    v.push("str".clone())
+    v.push("nth".clone())
+    v
+}
+
+pub fn builtin_id(name: str) -> i64 {
+    if name == "add" { B_ADD }
+    else if name == "sub" { B_SUB }
+    else if name == "mul" { B_MUL }
+    else if name == "div" { B_DIV }
+    else if name == "mod" { B_MOD }
+    else if name == "eq" { B_EQ }
+    else if name == "lt" { B_LT }
+    else if name == "le" { B_LE }
+    else if name == "gt" { B_GT }
+    else if name == "ge" { B_GE }
+    else if name == "not" { B_NOT }
+    else if name == "len" { B_LEN }
+    else if name == "range" { B_RANGE }
+    else if name == "filter" { B_FILTER }
+    else if name == "map" { B_MAP }
+    else if name == "reduce" { B_REDUCE }
+    else if name == "println" { B_PRINTLN }
+    else if name == "prn" { B_PRN }
+    else if name == "print" { B_PRINT }
+    else if name == "cons" { B_CONS }
+    else if name == "list" { B_LIST }
+    else if name == "rev" { B_REV }
+    else if name == "str" { B_STR }
+    else if name == "nth" { B_NTH }
+    else { B_NONE }
+}
+
+/// -1 = вариадик, 0 = не билтин, n>0 = точная арность
+fn builtin_arity_of(id: i64) -> i64 {
+    if id == B_ADD || id == B_SUB || id == B_MUL || id == B_DIV || id == B_MOD
+        || id == B_EQ || id == B_LT || id == B_LE || id == B_GT || id == B_GE
+        || id == B_RANGE || id == B_FILTER || id == B_MAP
+        || id == B_CONS || id == B_NTH { 2 }
+    else if id == B_NOT || id == B_NEG || id == B_LEN || id == B_PRINT
+        || id == B_REV || id == B_STR { 1 }
+    else if id == B_REDUCE { 3 }
+    else if id == B_PRINTLN || id == B_PRN || id == B_LIST { -1 }
+    else { 0 }
+}
+
+fn seed_arities() -> Arities {
+    let m = Map.new<str, i64>()
+    let v = Set.new<str>()
+    let names = builtin_names()
+    for nm in names {
+        let id = builtin_id(nm)
+        let k = builtin_arity_of(id)
+        if k == -1 { v.insert(nm.clone()) }
+        else if k > 0 { m.insert(nm.clone(), k) }
+    }
+    Arities { arity: m, variadic: v }
+}
+
+fn prescan(toks: Vec<Tok>) -> Arities fails { Err } {
+    let ar = seed_arities()
+    let n = toks.len()
+    let i: u64 = 0u64
+    let stmt_start = true
+    while i < n {
+        let t = toks.get(i) ?? Tok.Eof
+        let tg = tag(t.clone())
+        if tg == T_DOT {
+            stmt_start = true
+            i = i + 1u64
+            continue
+        }
+        if tg == T_EOF { break }
+        if !stmt_start {
+            i = i + 1u64
+            continue
+        }
+        stmt_start = false
+        if tg == T_NAME && tag(toks.get(i + 1u64) ?? Tok.Eof) == T_LPAREN {
+            let j = i + 2u64
+            let depth: i64 = 1
+            let params: i64 = 0
+            while j < n && depth > 0 {
+                let kj = tag(toks.get(j) ?? Tok.Eof)
+                if kj == T_LPAREN { depth = depth + 1 }
+                else if kj == T_RPAREN { depth = depth - 1 }
+                else if depth == 1 && kj == T_NAME { params = params + 1 }
+                j = j + 1u64
+            }
+            if depth == 0 && tag(toks.get(j) ?? Tok.Eof) == T_EQ {
+                let name = match t { .Name(s) => s, _ => "".clone() }
+                ar.arity.insert(name.clone(), params)
+            }
+        }
+        i = i + 1u64
+    }
+    ar
+}
+
+// ---------------------------------------------------------------- AST
+pub enum Expr {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Str(str),
+    Var(str),
+    Call(Expr, Vec<Expr>),
+    Bin(str, Expr, Expr),
+    Neg(Expr),
+    Not(Expr),
+    Placeholder,
+    Lambda(Vec<str>, Expr),
+    Cond(Vec<Expr>, Option<Expr>),
+    If(Expr, Expr, Expr),
+}
+
+pub struct Clause { name: str, params: Vec<str>, body: Expr, guard: Option<Expr> }
+
+pub enum Item {
+    Clause(Clause),
+    Bind(str, Expr),
+    Eval(Expr),
+    Nop,
+}
+
+// ---------------------------------------------------------------- парсер
+pub struct P { toks: Vec<Tok>, pos: u64, ar: Arities, stage: bool }
+
+pub fn parse(toks: Vec<Tok>, ar: Arities) -> Vec<Item> fails { Err } {
+    let p = P { toks: toks.clone(), pos: 0u64, ar: ar.clone(), stage: false }
+    p.program()?
+}
+
+fn P.peek(p: P) -> Tok { p.toks.get(p.pos) ?? Tok.Eof }
+fn P.at(p: P, k: u64) -> Tok { p.toks.get(p.pos + k) ?? Tok.Eof }
+
+fn P.bump(mut p: P) -> Tok {
+    let t = p.peek()
+    p.pos = p.pos + 1u64
+    t
+}
+
+fn P.eat(mut p: P, tg: i64) -> bool {
+    if tag(p.peek()) == tg {
+        let _ = p.bump()
+        true
+    } else { false }
+}
+
+fn P.expect(mut p: P, tg: i64) -> () fails { Err } {
+    if tag(p.peek()) == tg { let _ = p.bump() }
+    else { fail Err { kind: K_READ, at: p.pos } }
+}
+
+fn P.program(mut p: P) -> Vec<Item> fails { Err } {
+    let items = Vec.new<Item>()
+    while tag(p.peek()) != T_EOF {
+        let tg = tag(p.peek())
+        if tg == T_DOT || tg == T_COMMA {
+            let _ = p.bump()
+            continue
+        }
+        let it = p.item()?
+        items.push(it)
+    }
+    items
+}
+
+/// Скан до закрывающей `)` и проверка, что следом `=` — значит это клауза.
+fn P.looks_like_clause(p: P) -> bool {
+    let j = p.pos + 1u64
+    let depth: i64 = 0
+    let done = false
+    let res = false
+    while !done {
+        let k = tag(p.toks.get(j) ?? Tok.Eof)
+        if k == T_EOF { done = true }
+        else if k == T_LPAREN {
+            depth = depth + 1
+            j = j + 1u64
+        } else if k == T_RPAREN {
+            depth = depth - 1
+            if depth == 0 {
+                res = tag(p.toks.get(j + 1u64) ?? Tok.Eof) == T_EQ
+                done = true
+            }
+            j = j + 1u64
+        } else { j = j + 1u64 }
+    }
+    res
+}
+
+fn is_caps_head(t: Tok) -> bool {
+    match t { .Name(s) => s == "caps", _ => false }
+}
+
+fn P.item(mut p: P) -> Item fails { Err } {
+    let t = p.peek()
+    let tg = tag(t.clone())
+    if tg == T_NAME && tag(p.at(1u64)) == T_LPAREN && p.looks_like_clause() {
+        let name = match t { .Name(s) => s, _ => "".clone() }
+        let _ = p.bump() // name
+        let _ = p.bump() // (
+        let params = Vec.new<str>()
+        while tag(p.peek()) != T_RPAREN && tag(p.peek()) != T_EOF {
+            let pt = p.bump()
+            if tag(pt.clone()) == T_NAME {
+                match pt { .Name(s) => params.push(s), _ => {} }
+            }
+        }
+        p.expect(T_RPAREN)?
+        p.expect(T_EQ)?
+        let body = p.expr()?
+        let guard: Option<Expr> = .None
+        if tag(p.peek()) == T_WHEN {
+            let _ = p.bump()
+            guard = .Some(p.expr()?)
+        }
+        p.expect(T_DOT)?
+        Item.Clause(Clause { name: name, params: params, body: body, guard: guard })
+    } else if tg == T_NAME && tag(p.at(1u64)) == T_EQ {
+        let name = match t { .Name(s) => s, _ => "".clone() }
+        let _ = p.bump()
+        let _ = p.bump()
+        let body = p.expr()?
+        p.expect(T_DOT)?
+        Item.Bind(name, body)
+    } else if tg == T_NAME && tag(p.at(1u64)) == T_LPAREN && is_caps_head(t.clone()) {
+        // caps(:fs). — для M0 просто пропускаем (капсы в ядре M0 не реализованы)
+        while tag(p.peek()) != T_DOT && tag(p.peek()) != T_EOF {
+            let _ = p.bump()
+        }
+        let _ = p.eat(T_DOT)
+        Item.Nop
+    } else {
+        let e = p.expr()?
+        p.expect(T_DOT)?
+        Item.Eval(e)
+    }
+}
+
+fn P.expr(mut p: P) -> Expr fails { Err } { p.or_expr()? }
+
+fn P.or_expr(mut p: P) -> Expr fails { Err } {
+    let out = p.and_expr()?
+    while tag(p.peek()) == T_OR {
+        let _ = p.bump()
+        let right = p.and_expr()?
+        out = Expr.Bin("or".clone(), out, right)
+    }
+    out
+}
+
+fn P.and_expr(mut p: P) -> Expr fails { Err } {
+    let out = p.cmp_expr()?
+    while tag(p.peek()) == T_AND {
+        let _ = p.bump()
+        let right = p.cmp_expr()?
+        out = Expr.Bin("and".clone(), out, right)
+    }
+    out
+}
+
+fn cmp_tag(t: Tok) -> i64 {
+    let tg = tag(t)
+    if tg == T_EQ || tg == T_LT || tg == T_LE || tg == T_GT || tg == T_GE { tg } else { 0 }
+}
+
+fn P.cmp_expr(mut p: P) -> Expr fails { Err } {
+    let left = p.pipe()?
+    let tg = cmp_tag(p.peek())
+    if tg == T_EQ { let _ = p.bump(); let right = p.pipe()?; Expr.Bin("=".clone(), left, right) }
+    else if tg == T_LT { let _ = p.bump(); let right = p.pipe()?; Expr.Bin("<".clone(), left, right) }
+    else if tg == T_LE { let _ = p.bump(); let right = p.pipe()?; Expr.Bin("<=".clone(), left, right) }
+    else if tg == T_GT { let _ = p.bump(); let right = p.pipe()?; Expr.Bin(">".clone(), left, right) }
+    else if tg == T_GE { let _ = p.bump(); let right = p.pipe()?; Expr.Bin(">=".clone(), left, right) }
+    else { left }
+}
+
+fn P.pipe(mut p: P) -> Expr fails { Err } {
+    let out = p.add_expr()?
+    while tag(p.peek()) == T_PIPE {
+        let _ = p.bump()
+        let saved = p.stage
+        p.stage = true
+        let stg = p.add_expr()?
+        p.stage = saved
+        out = attach(out, stg)
+    }
+    out
+}
+
+fn P.add_expr(mut p: P) -> Expr fails { Err } {
+    let out = p.mul_expr()?
+    while tag(p.peek()) == T_PLUS || tag(p.peek()) == T_MINUS {
+        let tg = tag(p.bump())
+        let right = p.mul_expr()?
+        if tg == T_PLUS { out = Expr.Bin("+".clone(), out, right) }
+        else { out = Expr.Bin("-".clone(), out, right) }
+    }
+    out
+}
+
+fn P.mul_expr(mut p: P) -> Expr fails { Err } {
+    let out = p.unary()?
+    while tag(p.peek()) == T_STAR || tag(p.peek()) == T_SLASH || tag(p.peek()) == T_PERCENT {
+        let tg = tag(p.bump())
+        let right = p.unary()?
+        if tg == T_STAR { out = Expr.Bin("*".clone(), out, right) }
+        else if tg == T_SLASH { out = Expr.Bin("/".clone(), out, right) }
+        else { out = Expr.Bin("%".clone(), out, right) }
+    }
+    out
+}
+
+fn P.unary(mut p: P) -> Expr fails { Err } {
+    let tg = tag(p.peek())
+    if tg == T_MINUS {
+        let _ = p.bump()
+        let v = p.unary()?
+        Expr.Neg(v)
+    } else if tg == T_NOT {
+        let _ = p.bump()
+        let v = p.unary()?
+        Expr.Not(v)
+    } else {
+        p.primary()?
+    }
+}
+
+fn starts_primary_tok(t: Tok) -> bool {
+    let tg = tag(t)
+    tg == T_NUM || tg == T_STR || tg == T_NAME || tg == T_TRUE || tg == T_FALSE
+        || tg == T_NIL || tg == T_UNDERSCORE || tg == T_LPAREN || tg == T_IF
+        || tg == T_COND || tg == T_NOT
+}
+
+fn P.primary(mut p: P) -> Expr fails { Err } {
+    let t = p.peek()
+    let tg = tag(t.clone())
+    if tg == T_NUM {
+        let _ = p.bump()
+        match t { .Num(v) => Expr.Int(v), _ => Expr.Nil }
+    } else if tg == T_STR {
+        let _ = p.bump()
+        match t { .Str(s) => Expr.Str(s), _ => Expr.Nil }
+    } else if tg == T_TRUE {
+        let _ = p.bump()
+        Expr.Bool(true)
+    } else if tg == T_FALSE {
+        let _ = p.bump()
+        Expr.Bool(false)
+    } else if tg == T_NIL {
+        let _ = p.bump()
+        Expr.Nil
+    } else if tg == T_UNDERSCORE {
+        let _ = p.bump()
+        Expr.Placeholder
+    } else if tg == T_NAME {
+        let _ = p.bump()
+        let name = match t { .Name(s) => s, _ => "".clone() }
+        if tag(p.peek()) == T_LPAREN { p.call(name)? }
+        else { Expr.Var(name) }
+    } else if tg == T_LPAREN {
+        let _ = p.bump()
+        let e = p.expr()?
+        p.expect(T_RPAREN)?
+        e
+    } else if tg == T_IF {
+        p.if_expr()?
+    } else if tg == T_COND {
+        p.cond_expr()?
+    } else {
+        fail Err { kind: K_READ, at: p.pos }
+    }
+}
+
+fn P.if_expr(mut p: P) -> Expr fails { Err } {
+    let _ = p.bump()
+    let c = p.expr()?
+    p.expect(T_THEN)?
+    let a = p.expr()?
+    p.expect(T_ELSE)?
+    let b = p.expr()?
+    Expr.If(c, a, b)
+}
+
+fn P.cond_expr(mut p: P) -> Expr fails { Err } {
+    let _ = p.bump()
+    let parts = Vec.new<Expr>()
+    let els: Option<Expr> = .None
+    let done = false
+    while !done {
+        let tg = tag(p.peek())
+        if tg == T_ELSE {
+            let _ = p.bump()
+            els = .Some(p.expr()?)
+            done = true
+        } else if tg == T_DOT || tg == T_EOF {
+            done = true
+        } else {
+            let c = p.expr()?
+            p.expect(T_THEN)?
+            let v = p.expr()?
+            parts.push(c)
+            parts.push(v)
+        }
+    }
+    Expr.Cond(parts, els)
+}
+
+fn P.call(mut p: P, name: str) -> Expr fails { Err } {
+    let _ = p.bump() // (
+    let known = p.ar.arity.lookup(name) ?? -1i64
+    let variadic = p.ar.variadic.contains(name)
+    let args = Vec.new<Expr>()
+    if known >= 0 && !variadic {
+        while args.len().to_i64() < known {
+            while tag(p.peek()) == T_COMMA { let _ = p.bump() }
+            let tg = tag(p.peek())
+            if tg == T_RPAREN {
+                if p.stage {
+                    let _ = p.bump()
+                    return Expr.Call(Expr.Var(name.clone()), args)
+                }
+                fail Err { kind: K_ARITY, at: p.pos }
+            }
+            if tg == T_DOT || tg == T_EOF || tg == T_THEN || tg == T_ELSE || tg == T_WHEN {
+                fail Err { kind: K_ARITY, at: p.pos }
+            }
+            let a = p.arg()?
+            args.push(a)
+        }
+        if tag(p.peek()) == T_RPAREN { let _ = p.bump() }
+        else if starts_primary_tok(p.peek()) { fail Err { kind: K_ARITY, at: p.pos } }
+    } else {
+        let open = true
+        while open {
+            while tag(p.peek()) == T_COMMA { let _ = p.bump() }
+            let tg = tag(p.peek())
+            if tg == T_RPAREN {
+                let _ = p.bump()
+                open = false
+            } else if tg == T_EOF {
+                fail Err { kind: K_READ, at: p.pos }
+            } else if tg == T_DOT || tg == T_THEN || tg == T_ELSE || tg == T_WHEN {
+                fail Err { kind: K_READ, at: p.pos }
+            } else {
+                let a = p.arg()?
+                args.push(a)
+            }
+        }
+    }
+    Expr.Call(Expr.Var(name.clone()), args)
+}
+
+fn P.arg(mut p: P) -> Expr fails { Err } { p.expr()? }
+
+// ---------------------------------------------------------------- pipe attach / placeholder
+fn has_ph(e: Expr) -> bool {
+    match e {
+        .Placeholder => true,
+        .Call(f, args) => {
+            let hit = has_ph(f)
+            for a in args {
+                if has_ph(a.clone()) { hit = true }
+            }
+            hit
+        }
+        .Bin(_, a, b) => has_ph(a.clone()) || has_ph(b.clone()),
+        .Neg(a) => has_ph(a.clone()),
+        .Not(a) => has_ph(a.clone()),
+        .Lambda(_, b) => has_ph(b.clone()),
+        .If(c, a, b) => has_ph(c.clone()) || has_ph(a.clone()) || has_ph(b.clone()),
+        .Cond(parts, els) => {
+            let hit = false
+            for x in parts {
+                if has_ph(x.clone()) { hit = true }
+            }
+            match els {
+                .Some(y) => {
+                    if has_ph(y.clone()) { hit = true }
+                }
+                .None => {}
+            }
+            hit
+        }
+        _ => false,
+    }
+}
+
+fn replace_ph(e: Expr) -> Expr {
+    match e {
+        .Placeholder => Expr.Var("__arg".clone()),
+        .Call(f, args) => {
+            let out = Vec.new<Expr>()
+            for a in args {
+                out.push(replace_ph(a.clone()))
+            }
+            Expr.Call(replace_ph(f.clone()), out)
+        }
+        .Bin(op, a, b) => Expr.Bin(op.clone(), replace_ph(a.clone()), replace_ph(b.clone())),
+        .Neg(a) => Expr.Neg(replace_ph(a.clone())),
+        .Not(a) => Expr.Not(replace_ph(a.clone())),
+        .Lambda(ps, b) => {
+            let nps = Vec.new<str>()
+            for x in ps { nps.push(x.clone()) }
+            Expr.Lambda(nps, replace_ph(b.clone()))
+        }
+        .If(c, a, b) => Expr.If(replace_ph(c.clone()), replace_ph(a.clone()), replace_ph(b.clone())),
+        .Cond(parts, els) => {
+            let out = Vec.new<Expr>()
+            for x in parts { out.push(replace_ph(x.clone())) }
+            let eout: Option<Expr> = .None
+            match els {
+                .Some(y) => { eout = .Some(replace_ph(y.clone())) }
+                .None => {}
+            }
+            Expr.Cond(out, eout)
+        }
+        .Nil => Expr.Nil,
+        .Bool(b) => Expr.Bool(b),
+        .Int(n) => Expr.Int(n),
+        .Str(s) => Expr.Str(s.clone()),
+        .Var(nm) => Expr.Var(nm.clone()),
+    }
+}
+
+fn make_lambda(body: Expr) -> Expr {
+    let ps = Vec.new<str>()
+    ps.push("__arg".clone())
+    Expr.Lambda(ps, body.clone())
+}
+
+fn attach(value: Expr, stage: Expr) -> Expr {
+    match stage {
+        .Call(callee, args) => {
+            let out = Vec.new<Expr>()
+            for a in args {
+                if has_ph(a.clone()) {
+                    out.push(make_lambda(replace_ph(a.clone())))
+                } else {
+                    out.push(a.clone())
+                }
+            }
+            out.push(value.clone())
+            Expr.Call(callee.clone(), out)
+        }
+        .Var(name) => {
+            let args = Vec.new<Expr>()
+            args.push(value.clone())
+            Expr.Call(Expr.Var(name.clone()), args)
+        }
+        other => {
+            let args = Vec.new<Expr>()
+            args.push(value.clone())
+            if has_ph(other.clone()) {
+                Expr.Call(make_lambda(replace_ph(other.clone())), args)
+            } else {
+                Expr.Call(other.clone(), args)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- значения
+pub struct FnDef {
+    name: str,
+    clauses: Vec<Clause>,
+    env: Vec<Map<str, Val>>,
+}
+
+pub enum Val {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Str(str),
+    List(Vec<Val>),
+    Fn(FnDef),
+    Builtin(i64),
+}
+
+pub struct State {
+    fuel: i64,
+    depth: i64,
+    max_depth: i64,
+    globals: Map<str, Val>,
+}
+
+fn emit(s: str) needs { std.sys.Stdio } {
+    let _rc: i64 = try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+    let _ = _rc
+}
+
+fn show_val(v: Val) -> str {
+    match v {
+        .Str(s) => "\"${s}\"",
+        .Nil => "nil".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(n) => "${n}",
+        .List(xs) => {
+            let out = "(".clone()
+            let first = true
+            for x in xs {
+                if !first { out.push(" ") }
+                out.push(show_val(x.clone()))
+                first = false
+            }
+            out.push(")")
+            out
+        }
+        .Fn(def) => "<fn ${def.name}>",
+        .Builtin(id) => "<builtin ${id}>",
+    }
+}
+
+fn render_val(v: Val) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Nil => "nil".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(n) => "${n}",
+        .List(xs) => {
+            let out = "(".clone()
+            let first = true
+            for x in xs {
+                if !first { out.push(" ") }
+                out.push(show_val(x.clone()))
+                first = false
+            }
+            out.push(")")
+            out
+        }
+        .Fn(def) => "<fn ${def.name}>",
+        .Builtin(id) => "<builtin ${id}>",
+    }
+}
+
+fn val_eq(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Nil, .Nil) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.List(x), .List(y)) => {
+            let ok = x.len() == y.len()
+            let xv = x.clone()
+            let yv = y.clone()
+            let i: u64 = 0u64
+            while i < xv.len() && ok {
+                let lv = xv.get(i) ?? Val.Nil
+                let rv = yv.get(i) ?? Val.Nil
+                if !val_eq(lv, rv) { ok = false }
+                i = i + 1u64
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn arith(l: Val, r: Val, op: str) -> Val fails { Err } {
+    match (l, r) {
+        (.Int(x), .Int(y)) => {
+            if op == "+" { Val.Int(x + y) }
+            else if op == "-" { Val.Int(x - y) }
+            else if op == "*" { Val.Int(x * y) }
+            else if op == "/" {
+                if y == 0 { fail Err { kind: K_RUNTIME, at: 0u64 } }
+                Val.Int(x / y)
+            } else if op == "%" {
+                if y == 0 { fail Err { kind: K_RUNTIME, at: 0u64 } }
+                Val.Int(x % y)
+            } else { fail Err { kind: K_RUNTIME, at: 0u64 } }
+        }
+        (.Str(x), .Str(y)) => {
+            if op == "+" {
+                let out = x.clone()
+                out.push(y.clone())
+                Val.Str(out)
+            } else { fail Err { kind: K_TYPE, at: 0u64 } }
+        }
+        _ => fail Err { kind: K_TYPE, at: 0u64 },
+    }
+}
+
+fn cmp_op(l: Val, r: Val, op: str) -> Val fails { Err } {
+    match (l, r) {
+        (.Int(x), .Int(y)) => {
+            if op == "<" { Val.Bool(x < y) }
+            else if op == "<=" { Val.Bool(x <= y) }
+            else if op == ">" { Val.Bool(x > y) }
+            else if op == ">=" { Val.Bool(x >= y) }
+            else { fail Err { kind: K_RUNTIME, at: 0u64 } }
+        }
+        _ => fail Err { kind: K_TYPE, at: 0u64 },
+    }
+}
+
+fn lookup_val(st: State, env: Vec<Map<str, Val>>, name: str) -> Option<Val> {
+    let out: Option<Val> = .None
+    for frame in env {
+        match frame.lookup(name) {
+            .Some(v) => { out = .Some(v.clone()) }
+            .None => {}
+        }
+    }
+    if out.is_none() {
+        match st.globals.lookup(name) {
+            .Some(v) => { out = .Some(v.clone()) }
+            .None => {}
+        }
+    }
+    if out.is_none() {
+        let id = builtin_id(name)
+        if id != B_NONE { out = .Some(Val.Builtin(id)) }
+    }
+    out
+}
+
+fn eval(mut st: State, env: Vec<Map<str, Val>>, e: Expr) -> Val needs { std.sys.Stdio } fails { Err } {
+    if st.fuel <= 0 { fail Err { kind: K_FUEL, at: 0u64 } }
+    st.fuel = st.fuel - 1
+    match e {
+        .Nil => Val.Nil,
+        .Bool(b) => Val.Bool(b),
+        .Int(n) => Val.Int(n),
+        .Str(s) => Val.Str(s.clone()),
+        .Placeholder => Val.Nil,
+        .Var(name) => {
+            let got = lookup_val(st, env, name)
+            match got {
+                .Some(v) => v,
+                .None => fail Err { kind: K_UNBOUND, at: 0u64 },
+            }
+        }
+        .Lambda(params, body) => {
+            let ps = params.clone()
+            let cs = Vec.new<Clause>()
+            let fname = "<lambda>".clone()
+            cs.push(Clause { name: fname.clone(), params: ps, body: body.clone(), guard: .None })
+            Val.Fn(FnDef { name: fname, clauses: cs, env: env.clone() })
+        }
+        .Neg(a) => {
+            let v = eval(mut st, env, a)?
+            if v is .Int(n) { Val.Int(0 - n) }
+            else { fail Err { kind: K_TYPE, at: 0u64 } }
+        }
+        .Not(a) => {
+            let v = eval(mut st, env, a)?
+            if v is .Bool(b) { Val.Bool(!b) }
+            else { fail Err { kind: K_TYPE, at: 0u64 } }
+        }
+        .Bin(op, a, b) => eval_bin(mut st, env, op, a, b)?,
+        .Call(f, args) => {
+            let fv = eval(mut st, env, f)?
+            let av = Vec.new<Val>()
+            for a in args {
+                let x = eval(mut st, env, a.clone())?
+                av.push(x)
+            }
+            call_value(mut st, fv, av)?
+        }
+        .If(c, a, b) => {
+            let cv = eval(mut st, env, c)?
+            if cv is .Bool(bb) {
+                if bb { eval(mut st, env, a)? } else { eval(mut st, env, b)? }
+            } else { fail Err { kind: K_TYPE, at: 0u64 } }
+        }
+        .Cond(parts, els) => {
+            let pv = parts.clone()
+            let n = pv.len()
+            let idx: u64 = 0u64
+            let res: Option<Val> = .None
+            while idx + 1u64 < n && res.is_none() {
+                let c = pv.get(idx) ?? Expr.Nil
+                let v = pv.get(idx + 1u64) ?? Expr.Nil
+                let cv = eval(mut st, env, c)?
+                if cv is .Bool(bb) {
+                    if bb { res = .Some(eval(mut st, env, v)?) }
+                } else { fail Err { kind: K_TYPE, at: 0u64 } }
+                idx = idx + 2u64
+            }
+            match res {
+                .Some(x) => x,
+                .None => match els {
+                    .Some(ee) => eval(mut st, env, ee.clone())?,
+                    .None => Val.Nil,
+                },
+            }
+        }
+    }
+}
+
+fn eval_bin(mut st: State, env: Vec<Map<str, Val>>, op: str, a: Expr, b: Expr) -> Val needs { std.sys.Stdio } fails { Err } {
+    if op == "and" {
+        let lv = eval(mut st, env, a)?
+        if lv is .Bool(x) {
+            if x { eval(mut st, env, b)? } else { Val.Bool(false) }
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    } else if op == "or" {
+        let lv = eval(mut st, env, a)?
+        if lv is .Bool(x) {
+            if x { Val.Bool(true) } else { eval(mut st, env, b)? }
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    } else {
+        let lv = eval(mut st, env, a)?
+        let rv = eval(mut st, env, b)?
+        if op == "+" { arith(lv, rv, "+")? }
+        else if op == "-" { arith(lv, rv, "-")? }
+        else if op == "*" { arith(lv, rv, "*")? }
+        else if op == "/" { arith(lv, rv, "/")? }
+        else if op == "%" { arith(lv, rv, "%")? }
+        else if op == "=" { Val.Bool(val_eq(lv, rv)) }
+        else if op == "<" { cmp_op(lv, rv, "<")? }
+        else if op == "<=" { cmp_op(lv, rv, "<=")? }
+        else if op == ">" { cmp_op(lv, rv, ">")? }
+        else if op == ">=" { cmp_op(lv, rv, ">=")? }
+        else { fail Err { kind: K_RUNTIME, at: 0u64 } }
+    }
+}
+
+fn arg_at(args: Vec<Val>, i: u64) -> Val {
+    args.get(i) ?? Val.Nil
+}
+
+fn call_value(mut st: State, callee: Val, args: Vec<Val>) -> Val needs { std.sys.Stdio } fails { Err } {
+    match callee {
+        .Fn(def) => {
+            let d = def.clone()
+            call_fn(mut st, d, args)?
+        }
+        .Builtin(id) => {
+            let i = id
+            builtin_call(mut st, i, args)?
+        }
+        _ => fail Err { kind: K_TYPE, at: 0u64 },
+    }
+}
+
+fn call_fn(mut st: State, def: FnDef, args: Vec<Val>) -> Val needs { std.sys.Stdio } fails { Err } {
+    if st.depth >= st.max_depth { fail Err { kind: K_DEPTH, at: 0u64 } }
+    st.depth = st.depth + 1
+    let out: Option<Val> = .None
+    let cls = def.clauses.clone()
+    let base_env = def.env.clone()
+    for c in move cls {
+        if out.is_none() {
+            if c.params.len() == args.len() {
+                let frame = Map.new<str, Val>()
+                let k: u64 = 0u64
+                let ps = c.params.clone()
+                for pn in move ps {
+                    let av = args.get(k) ?? Val.Nil
+                    frame.insert(pn, av)
+                    k = k + 1u64
+                }
+                let newenv = base_env.clone()
+                newenv.push(frame)
+                let ok = match c.guard {
+                    .None => true,
+                    .Some(g) => {
+                        let gv = eval(mut st, newenv, g.clone())?
+                        if gv is .Bool(bb) { bb } else { false }
+                    }
+                }
+                if ok {
+                    let v = eval(mut st, newenv, c.body.clone())?
+                    out = .Some(v)
+                }
+            }
+        }
+    }
+    st.depth = st.depth - 1
+    match out {
+        .Some(v) => v,
+        .None => fail Err { kind: K_RUNTIME, at: 0u64 },
+    }
+}
+
+fn builtin_call(mut st: State, id: i64, args: Vec<Val>) -> Val needs { std.sys.Stdio } fails { Err } {
+    if id == B_ADD { arith(arg_at(args, 0u64), arg_at(args, 1u64), "+")? }
+    else if id == B_SUB { arith(arg_at(args, 0u64), arg_at(args, 1u64), "-")? }
+    else if id == B_MUL { arith(arg_at(args, 0u64), arg_at(args, 1u64), "*")? }
+    else if id == B_DIV { arith(arg_at(args, 0u64), arg_at(args, 1u64), "/")? }
+    else if id == B_MOD { arith(arg_at(args, 0u64), arg_at(args, 1u64), "%")? }
+    else if id == B_EQ { Val.Bool(val_eq(arg_at(args, 0u64), arg_at(args, 1u64))) }
+    else if id == B_LT { cmp_op(arg_at(args, 0u64), arg_at(args, 1u64), "<")? }
+    else if id == B_LE { cmp_op(arg_at(args, 0u64), arg_at(args, 1u64), "<=")? }
+    else if id == B_GT { cmp_op(arg_at(args, 0u64), arg_at(args, 1u64), ">")? }
+    else if id == B_GE { cmp_op(arg_at(args, 0u64), arg_at(args, 1u64), ">=")? }
+    else if id == B_NOT {
+        let v = arg_at(args, 0u64)
+        if v is .Bool(b) { Val.Bool(!b) } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_NEG {
+        let v = arg_at(args, 0u64)
+        if v is .Int(n) { Val.Int(0 - n) } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_LEN {
+        let v = arg_at(args, 0u64)
+        if v is .List(xs) { Val.Int(xs.len().to_i64()) }
+        else if v is .Str(s) { Val.Int(s.len().to_i64()) }
+        else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_RANGE {
+        let a = arg_at(args, 0u64)
+        let b = arg_at(args, 1u64)
+        if a is .Int(lo) {
+            if b is .Int(hi) {
+                let out = Vec.new<Val>()
+                let i: i64 = lo
+                while i < hi {
+                    out.push(Val.Int(i))
+                    i = i + 1
+                }
+                Val.List(out)
+            } else { fail Err { kind: K_TYPE, at: 0u64 } }
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_FILTER {
+        let f = arg_at(args, 0u64)
+        let xs = arg_at(args, 1u64)
+        if xs is .List(items) {
+            let src = items.clone()
+            let out = Vec.new<Val>()
+            for x in move src {
+                let one = Vec.new<Val>()
+                one.push(x.clone())
+                let v = call_value(mut st, f.clone(), one)?
+                if v is .Bool(keep) {
+                    if keep { out.push(x) }
+                } else { fail Err { kind: K_TYPE, at: 0u64 } }
+            }
+            Val.List(out)
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_MAP {
+        let f = arg_at(args, 0u64)
+        let xs = arg_at(args, 1u64)
+        if xs is .List(items) {
+            let src = items.clone()
+            let out = Vec.new<Val>()
+            for x in move src {
+                let one = Vec.new<Val>()
+                one.push(x)
+                let v = call_value(mut st, f.clone(), one)?
+                out.push(v)
+            }
+            Val.List(out)
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_REDUCE {
+        let f = arg_at(args, 0u64)
+        let init = arg_at(args, 1u64)
+        let xs = arg_at(args, 2u64)
+        if xs is .List(items) {
+            let src = items.clone()
+            let acc = init
+            for x in move src {
+                let two = Vec.new<Val>()
+                two.push(acc.clone())
+                two.push(x)
+                acc = call_value(mut st, f.clone(), two)?
+            }
+            acc
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_PRINTLN {
+        let text = "".clone()
+        let i: u64 = 0u64
+        while i < args.len() {
+            if i > 0u64 { text.push(" ") }
+            let part = render_val(args.get(i) ?? Val.Nil)
+            text.push(part)
+            i = i + 1u64
+        }
+        text.push("\n")
+        emit(text)
+        Val.Nil
+    }
+    else if id == B_PRN {
+        let text = "".clone()
+        let i: u64 = 0u64
+        while i < args.len() {
+            if i > 0u64 { text.push(" ") }
+            let part = show_val(args.get(i) ?? Val.Nil)
+            text.push(part)
+            i = i + 1u64
+        }
+        text.push("\n")
+        emit(text)
+        Val.Nil
+    }
+    else if id == B_PRINT {
+        let part = render_val(arg_at(args, 0u64))
+        emit(part)
+        Val.Nil
+    }
+    else if id == B_CONS {
+        let x = arg_at(args, 0u64)
+        let xs = arg_at(args, 1u64)
+        if xs is .List(items) {
+            let out = Vec.new<Val>()
+            out.push(x)
+            let src = items.clone()
+            for it in move src { out.push(it) }
+            Val.List(out)
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_LIST {
+        let out = Vec.new<Val>()
+        let i: u64 = 0u64
+        while i < args.len() {
+            out.push(args.get(i) ?? Val.Nil)
+            i = i + 1u64
+        }
+        Val.List(out)
+    }
+    else if id == B_REV {
+        let xs = arg_at(args, 0u64)
+        if xs is .List(items) {
+            let src = items.clone()
+            let out = Vec.new<Val>()
+            let i = src.len()
+            while i > 0u64 {
+                i = i - 1u64
+                out.push(src.get(i) ?? Val.Nil)
+            }
+            Val.List(out)
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else if id == B_STR {
+        Val.Str(render_val(arg_at(args, 0u64)))
+    }
+    else if id == B_NTH {
+        let xs = arg_at(args, 0u64)
+        let idx = arg_at(args, 1u64)
+        if idx is .Int(n) {
+            if xs is .List(items) {
+                if n >= 0 && n.to_u64() < items.len() {
+                    items.get(n.to_u64()) ?? Val.Nil
+                } else { fail Err { kind: K_RUNTIME, at: 0u64 } }
+            } else { fail Err { kind: K_TYPE, at: 0u64 } }
+        } else { fail Err { kind: K_TYPE, at: 0u64 } }
+    }
+    else { fail Err { kind: K_RUNTIME, at: 0u64 } }
+}
+
+fn make_fn(c: Clause, env: Vec<Map<str, Val>>) -> Val {
+    let cs = Vec.new<Clause>()
+    let nm = c.name.clone()
+    cs.push(c.clone())
+    Val.Fn(FnDef { name: nm, clauses: cs, env: env.clone() })
+}
+
+fn run_items(mut st: State, move items: Vec<Item>) -> Val needs { std.sys.Stdio } fails { Err } {
+    let empty: Vec<Map<str, Val>> = Vec.new<Map<str, Val>>()
+    // проход 1: группы клауз по имени (одно имя — один Fn со списком клауз)
+    let groups = Map.new<str, Vec<Clause>>()
+    let order = Vec.new<str>()
+    for it in items {
+        match it {
+            .Clause(c) => {
+                let cur = groups.lookup(c.name)
+                match cur {
+                    .Some(prev) => {
+                        let g = prev.clone()
+                        g.push(c.clone())
+                        groups.insert(c.name.clone(), g)
+                    }
+                    .None => {
+                        let g = Vec.new<Clause>()
+                        g.push(c.clone())
+                        groups.insert(c.name.clone(), g)
+                        order.push(c.name.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // группы заменяют прежние определения с тем же именем (hot reload / REPL)
+    let ord = order.clone()
+    for nm in move ord {
+        let cs = groups.lookup(nm) ?? Vec.new<Clause>()
+        let nm2 = nm.clone()
+        st.globals.insert(nm, Val.Fn(FnDef { name: nm2, clauses: cs, env: empty.clone() }))
+    }
+    // проход 2: привязки и выражения в порядке исходника
+    let last = Val.Nil
+    for it in move items {
+        match it {
+            .Bind(name, e) => {
+                let v = eval(mut st, empty, e)?
+                st.globals.insert(name, v)
+            }
+            .Eval(e) => {
+                last = eval(mut st, empty, e)?
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
+fn run_text(mut st: State, src: str) -> Val needs { std.sys.Stdio } fails { Err } {
+    let toks = lex(src)?
+    let ar = prescan(toks.clone())?
+    let items = parse(toks, ar)?
+    st.depth = 0
+    st.fuel = 200000
+    run_items(mut st, move items)?
+}
+
+fn run_source(src: str) -> Val needs { std.sys.Stdio } fails { Err } {
+    let st = State {
+        fuel: 200000,
+        depth: 0,
+        max_depth: 400,
+        globals: Map.new<str, Val>(),
+    }
+    run_text(mut st, src)?
+}
+
+fn is_nil(v: Val) -> bool {
+    match v { .Nil => true, _ => false }
+}
+
+fn report(e: Err) needs { std.sys.Stdio } {
+    emit("error: ${err_name(e.kind)} at ${e.at}\n")
+}
+
+fn repl_eval(mut st: State, src: str) needs { std.sys.Stdio } {
+    let res = try { run_text(mut st, src)? } catch { e => {
+        report(e)
+        Val.Nil
+    } }
+    if !is_nil(res) { emit("${show_val(res)}\n") }
+}
+
+fn repl_loop(mut st: State) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    emit("brev-on-blood (M0) — Blood port of BREV. Blank line submits.\n")
+    emit("brev> ")
+    let buf = std.bytes.Bytes.new()
+    let done: u64 = 0u64
+    let pending = "".clone()
+    let alive = true
+    while alive {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0u64 {
+            alive = false
+        } else {
+            let total = buf.len()
+            let i = done
+            let line_start = done
+            while i < total {
+                if buf.byte(i).to_i64() == 10 {
+                    let lb = std.bytes.Bytes.new()
+                    let k = line_start
+                    while k < i {
+                        lb.push_byte(buf.byte(k))
+                        k = k + 1u64
+                    }
+                    let line = bytes_to_str(lb)
+                    let t = line.trim()
+                    done = i + 1u64
+                    line_start = done
+                    if t.is_empty() {
+                        if !pending.is_empty() {
+                            repl_eval(mut st, pending.clone())
+                            pending = "".clone()
+                        }
+                    } else {
+                        pending.push(line)
+                        pending.push("\n")
+                        let sz = t.len()
+                        if sz > 0u64 && t.byte(sz - 1u64).to_i64() == 46 {
+                            repl_eval(mut st, pending.clone())
+                            pending = "".clone()
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+            done = line_start
+            emit("brev> ")
+        }
+    }
+    if !pending.is_empty() {
+        repl_eval(mut st, pending.clone())
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd = args.get(0u64) ?? ""
+        if cmd == "run" && args.len() >= 2u64 {
+            let path = args.get(1u64) ?? ""
+            let want_print = args.len() >= 3u64 && (args.get(2u64) ?? "") == "--print"
+            let got: Option<str> = try {
+                .Some(std.sys.Fs.read_text(path)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            match got {
+                .Some(src) => {
+                    try {
+                        let v = run_source(src)?
+                        if want_print { emit("${show_val(v)}\n") }
+                        0
+                    } catch { e => {
+                        report(e)
+                        1
+                    } }
+                }
+                .None => {
+                    emit("brev: cannot read file\n")
+                    1
+                }
+            }
+        } else if cmd == "eval" && args.len() >= 2u64 {
+            let src = args.get(1u64) ?? ""
+            try {
+                let v = run_source(src)?
+                if !is_nil(v) { emit("${show_val(v)}\n") }
+                0
+            } catch { e => {
+                report(e)
+                1
+            } }
+        } else if cmd == "repl" {
+            let st = State {
+                fuel: 200000,
+                depth: 0,
+                max_depth: 400,
+                globals: Map.new<str, Val>(),
+            }
+            try { repl_loop(mut st)? } catch { std.sys.IoError { .. } => {
+                report(Err { kind: K_IO, at: 0u64 })
+                1
+            } }
+        } else {
+            emit("usage: brev run FILE [--print] | brev eval SRC | brev repl\n")
+            2
+        }
+    }
+}

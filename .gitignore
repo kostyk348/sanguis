@@ -1,0 +1,7 @@
+target/
+scratch/
+ref/
+*.exe
+*.pdb
+*.obj
+*.lib
