@@ -1,3 +1,9 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="sanguis icon"></p>
+
+<p align="center"><img src="docs/banner.svg" alt="sanguis" width="100%"></p>
+
+<p align="center"><img src="docs/badge-blood.svg" alt="blood 0.0.28"> <img src="docs/badge-version.svg" alt="version 0.1.0"> <img src="docs/badge-license.svg" alt="MIT"> <img src="docs/badge-tests.svg" alt="tests see README"> <img src="docs/badge-stack.svg" alt="brev 0.27"></p>
+
 # Sanguis
 
 **BREV 0.27.0 implemented in [Blood](https://github.com/anomalyco/blood) 0.0.23 — no Rust at runtime.**
